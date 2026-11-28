@@ -164,20 +164,42 @@ router.post('/', authMiddleware, async (req, res) => {
   }
 });
 
+async function deleteUnusedCategoryImages(urls, excludeCategoryId) {
+  const candidates = (urls || []).filter(u => typeof u === 'string' && u.trim() !== '');
+  if (candidates.length === 0) return;
+
+  const allCategories = await getCollection('categories');
+  const activeUrls = new Set();
+  for (const cat of allCategories) {
+    if (String(cat.id) === String(excludeCategoryId)) continue;
+    if (cat.image) activeUrls.add(cat.image);
+    if (Array.isArray(cat.types)) {
+      cat.types.forEach(t => t?.image && activeUrls.add(t.image));
+    }
+  }
+
+  for (const imgUrl of candidates) {
+    if (!activeUrls.has(imgUrl)) {
+      await deleteImage(imgUrl);
+    }
+  }
+}
+
 router.put('/:id', authMiddleware, async (req, res) => {
   try {
     const oldCategory = await getDoc('categories', req.params.id);
     const updateData = req.body;
 
-    // Check for removed sub-category images
-    if (oldCategory && oldCategory.types && Array.isArray(oldCategory.types)) {
-      const newTypes = updateData.types || [];
-      const newImages = newTypes.map(t => t.image).filter(Boolean);
-      
-      const removedImages = oldCategory.types.map(t => t.image).filter(img => img && !newImages.includes(img));
-      for (const imgUrl of removedImages) {
-        await deleteImage(imgUrl);
+    if (oldCategory) {
+      const removedImages = [];
+      if (typeof updateData.image === 'string' && oldCategory.image && oldCategory.image !== updateData.image) {
+        removedImages.push(oldCategory.image);
       }
+      if (Array.isArray(oldCategory.types) && Array.isArray(updateData.types)) {
+        const newImages = updateData.types.map(t => t.image).filter(Boolean);
+        removedImages.push(...oldCategory.types.map(t => t.image).filter(img => img && !newImages.includes(img)));
+      }
+      await deleteUnusedCategoryImages(removedImages, req.params.id);
     }
 
     const updated = await setDoc('categories', req.params.id, updateData);
@@ -193,19 +215,13 @@ router.put('/:id', authMiddleware, async (req, res) => {
 router.delete('/:id', authMiddleware, async (req, res) => {
   try {
     const category = await getDoc('categories', req.params.id);
-    
-    // Delete main category image if exists
-    if (category && category.image) {
-      await deleteImage(category.image);
-    }
-
-    // Delete sub-category images if they exist
-    if (category && category.types && Array.isArray(category.types)) {
-      for (const type of category.types) {
-        if (type.image) {
-          await deleteImage(type.image);
-        }
+    if (category) {
+      const imgs = [];
+      if (category.image) imgs.push(category.image);
+      if (Array.isArray(category.types)) {
+        category.types.forEach(t => t?.image && imgs.push(t.image));
       }
+      await deleteUnusedCategoryImages(imgs, req.params.id);
     }
 
     await deleteDoc('categories', req.params.id);

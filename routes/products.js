@@ -200,25 +200,49 @@ router.post('/', authMiddleware, async (req, res) => {
   }
 });
 
+async function deleteUnusedProductImages(urls, excludeProductId) {
+  const candidates = (urls || []).filter(u => typeof u === 'string' && u.trim() !== '');
+  if (candidates.length === 0) return;
+
+  const allProducts = await getCollection('products');
+  const activeUrls = new Set();
+  for (const p of allProducts) {
+    if (String(p.id) === String(excludeProductId)) continue;
+    if (Array.isArray(p.images)) {
+      p.images.forEach(u => u && activeUrls.add(u));
+    }
+    if (typeof p.image === 'string' && p.image) {
+      activeUrls.add(p.image);
+    }
+  }
+
+  for (const imgUrl of candidates) {
+    if (!activeUrls.has(imgUrl)) {
+      await deleteImage(imgUrl);
+    }
+  }
+}
+
 // ─── PUT update product ──────────────────────────────────────
 router.put('/:id', authMiddleware, async (req, res) => {
   try {
     const oldProduct = await getDoc('products', req.params.id);
     const updateData = { ...req.body, updatedAt: new Date().toISOString() };
     
-    // Find removed images and delete them from Cloudinary
-    if (oldProduct) {
+    // Only diff & delete images when caller explicitly sends updated images/image fields
+    // (Prevents Quick Edit / Status Toggle partial updates from wiping Cloudinary images!)
+    const hasExplicitImages = Array.isArray(updateData.images) || typeof updateData.image === 'string';
+    if (oldProduct && hasExplicitImages) {
       const oldImages = Array.isArray(oldProduct.images) ? oldProduct.images : (oldProduct.image ? [oldProduct.image] : []);
-      const newImages = Array.isArray(updateData.images) ? updateData.images : (updateData.image ? [updateData.image] : []);
-      const removedImages = oldImages.filter(img => !newImages.includes(img));
-      for (const imgUrl of removedImages) {
-        await deleteImage(imgUrl);
-      }
+      const newImages = Array.isArray(updateData.images) ? updateData.images : [updateData.image];
+      const removedImages = oldImages.filter(img => img && !newImages.includes(img));
+      await deleteUnusedProductImages(removedImages, req.params.id);
     }
 
     const updated = await setDoc('products', req.params.id, updateData);
     apicache.clear();
     await deleteCache('products');
+    await deleteCache(`product_${req.params.id}`);
     res.json(updated);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -235,14 +259,13 @@ router.delete('/:id', authMiddleware, async (req, res) => {
       if (product.image && typeof product.image === 'string' && !imagesToDelete.includes(product.image)) {
         imagesToDelete.push(product.image);
       }
-      for (const imgUrl of imagesToDelete) {
-        await deleteImage(imgUrl);
-      }
+      await deleteUnusedProductImages(imagesToDelete, req.params.id);
     }
     
     await deleteDoc('products', req.params.id);
     apicache.clear();
     await deleteCache('products');
+    await deleteCache(`product_${req.params.id}`);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });

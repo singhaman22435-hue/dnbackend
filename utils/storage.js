@@ -64,10 +64,10 @@ const deleteImage = async (imageUrl) => {
       const publicId = extractPublicId(imageUrl);
       if (!publicId) return;
 
-      // Detect account dynamically from URL
-      let targetCloud = process.env.CLOUDINARY_CLOUD_NAME || 'uje56pqa';
-      let apiKey = process.env.CLOUDINARY_API_KEY || '361622763294372';
-      let apiSecret = process.env.CLOUDINARY_API_SECRET || 'j5ODN9YzFj11SAqB8xwYzK0zmtQ';
+      // Detect account dynamically from URL (defaulting to p0cbzhw6)
+      let targetCloud = process.env.CLOUDINARY_CLOUD_NAME || 'p0cbzhw6';
+      let apiKey = process.env.CLOUDINARY_API_KEY || '454734555652622';
+      let apiSecret = process.env.CLOUDINARY_API_SECRET || '8_L4tq_O8yOwRxiMO8VgQ5TAeMs';
 
       if (imageUrl.includes('/p0cbzhw6/')) {
         targetCloud = 'p0cbzhw6';

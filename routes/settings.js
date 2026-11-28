@@ -1,5 +1,5 @@
 const router = require('express').Router();
-const { getDoc, setDoc } = require('../middleware/db');
+const { getDoc, setDoc, getCollection } = require('../middleware/db');
 const { authMiddleware } = require('../middleware/auth');
 const { getCache, setCache, deleteCache } = require('../utils/cache');
 const jwt = require('jsonwebtoken');
@@ -7,8 +7,8 @@ const jwt = require('jsonwebtoken');
 const defaultHeroSlides = [
   {
     id: 1,
-    image: 'https://res.cloudinary.com/uje56pqa/image/upload/v1793024186/dnshoppy_hero/mvykozdqcsexefv0othe.jpg',
-    mobileImage: 'https://res.cloudinary.com/uje56pqa/image/upload/v1793030935/dnshoppy_hero/hero_mobile_2_v3.jpg',
+    image: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/caozyn2vonf5kvp8tjta.webp',
+    mobileImage: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/koj9dhptur0r6vf1dutj.webp',
     eyebrow: '✨ Royal Kolhapuri Touch',
     title: 'Shine With Elegance',
     subtitle: 'Celebrate special moments in royal Maharashtrian style with our exclusive jewellery and attire.',
@@ -18,8 +18,8 @@ const defaultHeroSlides = [
   },
   {
     id: 2,
-    image: 'https://res.cloudinary.com/uje56pqa/image/upload/v1793024189/dnshoppy_hero/ghohmna27iczdxvzkoso.jpg',
-    mobileImage: 'https://res.cloudinary.com/uje56pqa/image/upload/v1793030936/dnshoppy_hero/hero_mobile_3_v3.jpg',
+    image: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/gtzfizt9vaxpu1z4vxq1.webp',
+    mobileImage: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/rbncnhu6jdivk2wxxg7q.webp',
     eyebrow: '💎 Premium Jewellery & Sarees',
     title: 'Timeless Celebrations',
     subtitle: '100% authentic anti-tarnish jewellery, designer nauvari and silk sarees made for you.',
@@ -29,8 +29,8 @@ const defaultHeroSlides = [
   },
   {
     id: 3,
-    image: 'https://res.cloudinary.com/uje56pqa/image/upload/v1793024141/dnshoppy_hero/hrfcjnzhwyfpwm5vpcwb.jpg',
-    mobileImage: 'https://res.cloudinary.com/uje56pqa/image/upload/v1793030933/dnshoppy_hero/hero_mobile_1_v3.jpg',
+    image: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/nycopiy6p0zbtoogtqoi.webp',
+    mobileImage: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/pqf3ikw8brhfwxlksaha.webp',
     eyebrow: '👑 Direct Store Collection 2026',
     title: 'Grace & Heritage',
     subtitle: "Sangrul, Kolhapur's most trusted destination for handcrafted bridal sarees and festive fashion.",
@@ -156,6 +156,111 @@ router.post('/razorpay', authMiddleware, async (req, res) => {
 // Deprecated UPI settings endpoint (kept for backward compatibility)
 router.get('/upi', async (req, res) => {
   res.json({ upiId: '', businessName: 'DN Shoppy', deprecated: true });
+});
+
+// Admin-only batch Cloudinary URL migration / backup restore helper
+router.post('/migrate-p0c', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'admin' && req.user.role !== 'super_admin' && req.user.role !== undefined) {
+      return res.status(403).json({ error: 'Admin access required' });
+    }
+
+    const { urlMap = {}, productOverrides = {} } = req.body || {};
+    const stats = { productsUpdated: 0, categoriesUpdated: 0, settingsUpdated: 0 };
+
+    // 1. Update products
+    const products = await getCollection('products');
+    for (const p of products) {
+      let changed = false;
+      const origImgs = Array.isArray(p.images) ? p.images : (p.image ? [p.image] : []);
+      let nextImgs = origImgs.map(u => {
+        if (urlMap[u]) { changed = true; return urlMap[u]; }
+        return u;
+      });
+      if (Array.isArray(productOverrides[p.id]) && productOverrides[p.id].length > 0) {
+        const mappedOverride = productOverrides[p.id];
+        if (JSON.stringify(nextImgs) !== JSON.stringify(mappedOverride)) {
+          nextImgs = mappedOverride;
+          changed = true;
+        }
+      }
+      const patch = {};
+      if (changed) {
+        patch.images = nextImgs;
+        if (typeof p.image === 'string') patch.image = nextImgs[0] || '';
+      }
+      if (changed) {
+        patch.updatedAt = new Date().toISOString();
+        await setDoc('products', p.id, patch);
+        await deleteCache(`product_${p.id}`);
+        stats.productsUpdated++;
+      }
+    }
+
+    // 2. Update categories & subcategory types
+    const categories = await getCollection('categories');
+    for (const c of categories) {
+      let changed = false;
+      const updated = { ...c };
+      if (updated.image && urlMap[updated.image]) {
+        updated.image = urlMap[updated.image];
+        changed = true;
+      }
+      if (Array.isArray(updated.types)) {
+        updated.types = updated.types.map(t => {
+          if (t && t.image && urlMap[t.image]) {
+            changed = true;
+            return { ...t, image: urlMap[t.image] };
+          }
+          return t;
+        });
+      }
+      if (changed) {
+        await setDoc('categories', c.id, updated);
+        stats.categoriesUpdated++;
+      }
+    }
+
+    // 3. Update hero & lookbook settings
+    const heroDoc = await getDoc('settings', 'hero');
+    if (heroDoc && Array.isArray(heroDoc.slides)) {
+      let changed = false;
+      const nextSlides = heroDoc.slides.map(s => {
+        const next = { ...s };
+        if (next.image && urlMap[next.image]) { next.image = urlMap[next.image]; changed = true; }
+        if (next.mobileImage && urlMap[next.mobileImage]) { next.mobileImage = urlMap[next.mobileImage]; changed = true; }
+        return next;
+      });
+      if (changed) {
+        await setDoc('settings', 'hero', { slides: nextSlides });
+        stats.settingsUpdated++;
+      }
+    }
+
+    const lookbookDoc = await getDoc('settings', 'lookbook');
+    if (lookbookDoc) {
+      let changed = false;
+      const nextLookbook = { ...lookbookDoc };
+      for (const k of ['image1', 'image2', 'image3']) {
+        if (nextLookbook[k] && urlMap[nextLookbook[k]]) {
+          nextLookbook[k] = urlMap[nextLookbook[k]];
+          changed = true;
+        }
+      }
+      if (changed) {
+        await setDoc('settings', 'lookbook', nextLookbook);
+        stats.settingsUpdated++;
+      }
+    }
+
+    await deleteCache('products');
+    await deleteCache('categories');
+    await deleteCache('settings_');
+    res.json({ success: true, stats });
+  } catch (err) {
+    console.error('Migration error:', err);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 module.exports = router;

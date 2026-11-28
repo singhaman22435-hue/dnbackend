@@ -101,29 +101,25 @@ router.post('/', upload.single('file'), async (req, res) => {
       }
     }
 
-    // 2. Cloudinary Upload (Optimized with automatic downscale & compression so quota is never exceeded)
+    // 1. Cloudinary Upload (Forced to p0cbzhw6 with WebP + Eco downscaling so 25-credit free quota is never exceeded)
     const cloudinaryConfig = {
-      cloud_name: process.env.CLOUDINARY_CLOUD_NAME || 'p0cbzhw6',
-      api_key: process.env.CLOUDINARY_API_KEY || '454734555652622',
-      api_secret: process.env.CLOUDINARY_API_SECRET || '8_L4tq_O8yOwRxiMO8VgQ5TAeMs'
+      cloud_name: 'p0cbzhw6',
+      api_key: (process.env.CLOUDINARY_CLOUD_NAME === 'p0cbzhw6' && process.env.CLOUDINARY_API_KEY) || '454734555652622',
+      api_secret: (process.env.CLOUDINARY_CLOUD_NAME === 'p0cbzhw6' && process.env.CLOUDINARY_API_SECRET) || '8_L4tq_O8yOwRxiMO8VgQ5TAeMs'
     };
 
-    // If env is still pointing to the disabled account 'uje56pqa', automatically use the new working account
-    if (cloudinaryConfig.cloud_name === 'uje56pqa') {
-      cloudinaryConfig.cloud_name = 'p0cbzhw6';
-      cloudinaryConfig.api_key = '454734555652622';
-      cloudinaryConfig.api_secret = '8_L4tq_O8yOwRxiMO8VgQ5TAeMs';
-    }
-
     try {
+      const isImageUpload = (req.file.mimetype || '').startsWith('image/') && !req.file.mimetype.includes('gif');
       const uploadOptions = {
         folder: 'dnshoppy',
-        resource_type: 'auto',
-        transformation: [
-          { width: 1200, height: 1600, crop: 'limit' },
-          { quality: 'auto:good' },
-          { fetch_format: 'auto' }
-        ]
+        resource_type: isImageUpload ? 'image' : 'auto',
+        ...(isImageUpload ? {
+          format: 'webp',
+          transformation: [
+            { width: 900, height: 1200, crop: 'limit' },
+            { quality: 'auto:eco' }
+          ]
+        } : {})
       };
 
       const result = await cloudinary.uploader.upload(req.file.path, {
