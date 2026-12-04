@@ -4,22 +4,13 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
+const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
 const cloudinary = require('cloudinary').v2;
 const { PutObjectCommand } = require('@aws-sdk/client-s3');
-const { s3Client } = require('../utils/storage');
+const { s3Client, resolveCloudinaryCredentials } = require('../utils/storage');
 const { getDoc, setDoc, deleteDoc } = require('../middleware/db');
-
-// Configure cloudinary using CLOUDINARY_URL if it exists in env
-// Or using individual keys if provided
-if (process.env.CLOUDINARY_URL || (process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET)) {
-  if (!process.env.CLOUDINARY_URL) {
-    cloudinary.config({
-      cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-      api_key: process.env.CLOUDINARY_API_KEY,
-      api_secret: process.env.CLOUDINARY_API_SECRET
-    });
-  }
-}
+const { authMiddleware, uploadAuthMiddleware, JWT_SECRET } = require('../middleware/auth');
 
 // Create uploads directory if it doesn't exist
 const isVercel = process.env.VERCEL === '1';
@@ -70,7 +61,7 @@ const upload = multer({
   limits: { fileSize: 15 * 1024 * 1024 } // 15MB limit
 });
 
-router.post('/', upload.single('file'), async (req, res) => {
+router.post('/', uploadAuthMiddleware, upload.single('file'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No file uploaded' });
@@ -101,12 +92,11 @@ router.post('/', upload.single('file'), async (req, res) => {
       }
     }
 
-    // 1. Cloudinary Upload (Forced to p0cbzhw6 with WebP + Eco downscaling so 25-credit free quota is never exceeded)
-    const cloudinaryConfig = {
-      cloud_name: 'p0cbzhw6',
-      api_key: (process.env.CLOUDINARY_CLOUD_NAME === 'p0cbzhw6' && process.env.CLOUDINARY_API_KEY) || '454734555652622',
-      api_secret: (process.env.CLOUDINARY_CLOUD_NAME === 'p0cbzhw6' && process.env.CLOUDINARY_API_SECRET) || '8_L4tq_O8yOwRxiMO8VgQ5TAeMs'
-    };
+    // 1. Cloudinary Upload (Environment-configured with WebP + Eco downscaling)
+    const cloudinaryConfig = resolveCloudinaryCredentials();
+    if (!cloudinaryConfig) {
+      throw new Error('Cloudinary API credentials are not configured in server environment variables.');
+    }
 
     try {
       const isImageUpload = (req.file.mimetype || '').startsWith('image/') && !req.file.mimetype.includes('gif');
@@ -203,8 +193,19 @@ router.post('/', upload.single('file'), async (req, res) => {
 // ==========================================
 const mobileUploadSessions = new Map();
 
+// Mint a short-lived upload session + token for mobile QR uploads (admin/staff only)
+router.post('/session-token', authMiddleware, (req, res) => {
+  const sessionId = `${Date.now().toString(36)}${crypto.randomBytes(6).toString('hex')}`;
+  const uploadToken = jwt.sign(
+    { purpose: 'mobile_upload', sessionId, role: 'mobile_uploader' },
+    JWT_SECRET,
+    { expiresIn: '30m' }
+  );
+  res.json({ sessionId, uploadToken });
+});
+
 // Polled by the laptop
-router.get('/session/:sessionId', async (req, res) => {
+router.get('/session/:sessionId', authMiddleware, async (req, res) => {
   const { sessionId } = req.params;
   try {
     // 1. Check in-memory map first (instant if same instance)
@@ -231,9 +232,12 @@ router.get('/session/:sessionId', async (req, res) => {
   }
 });
 
-// Hit by the mobile phone after uploading to Cloudinary
-router.post('/session/:sessionId', express.json(), async (req, res) => {
+// Hit by the mobile phone after uploading media
+router.post('/session/:sessionId', uploadAuthMiddleware, express.json(), async (req, res) => {
   const { sessionId } = req.params;
+  if (req.uploadAuth && req.uploadAuth.sessionId !== sessionId) {
+    return res.status(403).json({ error: 'Upload token does not match this session' });
+  }
   const { urls } = req.body;
   
   if (!urls || !Array.isArray(urls)) {

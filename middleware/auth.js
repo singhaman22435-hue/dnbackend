@@ -1,9 +1,10 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dn_shoppy_secret_2026_secure';
+const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(48).toString('hex');
 
-if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
-  console.warn('⚠️ WARNING: Using fallback JWT_SECRET. Set JWT_SECRET in production env for maximum security.');
+if (!process.env.JWT_SECRET) {
+  console.error('🚨 CRITICAL: JWT_SECRET environment variable is not set! Using an ephemeral random key (sessions reset on restart).');
 }
 
 // ─── Strict Admin/Staff Auth Middleware ──────────────────────────
@@ -80,4 +81,41 @@ const customerAuthMiddleware = (req, res, next) => {
   }
 };
 
-module.exports = { authMiddleware, customerAuthMiddleware, JWT_SECRET };
+// ─── Upload Auth Middleware (Admin/Staff OR scoped Mobile Upload token) ───────
+const uploadAuthMiddleware = (req, res, next) => {
+  const bearerToken = req.headers.authorization?.split(' ')[1];
+  const uploadHeaderToken = req.headers['x-upload-token'];
+  const adminToken = bearerToken || req.cookies?.dn_admin_token;
+
+  if (uploadHeaderToken) {
+    try {
+      const decoded = jwt.verify(uploadHeaderToken, JWT_SECRET);
+      if (decoded.purpose === 'mobile_upload' && decoded.role === 'mobile_uploader') {
+        req.uploadAuth = decoded;
+        return next();
+      }
+    } catch {
+      return res.status(401).json({ error: 'Invalid or expired upload session token.' });
+    }
+  }
+
+  if (bearerToken) {
+    try {
+      const decoded = jwt.verify(bearerToken, JWT_SECRET);
+      if (decoded.purpose === 'mobile_upload' && decoded.role === 'mobile_uploader') {
+        req.uploadAuth = decoded;
+        return next();
+      }
+    } catch {
+      // Fall through to standard admin check below for accurate error handling
+    }
+  }
+
+  if (!adminToken) {
+    return res.status(401).json({ error: 'Authentication required to upload media.' });
+  }
+
+  return authMiddleware(req, res, next);
+};
+
+module.exports = { authMiddleware, customerAuthMiddleware, uploadAuthMiddleware, JWT_SECRET };

@@ -5,7 +5,8 @@ const { OAuth2Client } = require('google-auth-library');
 const db = require('../middleware/db');
 const { JWT_SECRET, customerAuthMiddleware } = require('../middleware/auth');
 
-const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID || 'dummy_client_id');
+const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || '').trim();
+const googleClient = GOOGLE_CLIENT_ID ? new OAuth2Client(GOOGLE_CLIENT_ID) : null;
 
 // Helper to sanitize user object before sending to client
 const sanitizeUser = (user) => {
@@ -166,23 +167,21 @@ router.post('/google', async (req, res) => {
   try {
     const { token } = req.body;
     if (!token) return res.status(400).json({ error: 'Google token required' });
+    if (!googleClient || !GOOGLE_CLIENT_ID) {
+      return res.status(503).json({ error: 'Google sign-in is not configured on the server' });
+    }
 
-    // Verify token with Google
+    // Verify token strictly with Google
     let payload;
     try {
       const ticket = await googleClient.verifyIdToken({
         idToken: token,
-        audience: process.env.GOOGLE_CLIENT_ID || undefined
+        audience: GOOGLE_CLIENT_ID
       });
       payload = ticket.getPayload();
     } catch (err) {
-      if (process.env.NODE_ENV === 'production') {
-        console.error('Google Verify Failed in Production:', err.message);
-        return res.status(401).json({ error: 'Invalid Google authentication token' });
-      }
-      // Non-production fallback only
-      payload = jwt.decode(token);
-      if (!payload || !payload.email) return res.status(401).json({ error: 'Invalid Google token' });
+      console.error('Google Verify Failed:', err.message);
+      return res.status(401).json({ error: 'Invalid Google authentication token' });
     }
 
     const email = payload.email.toLowerCase();

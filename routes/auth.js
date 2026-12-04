@@ -4,28 +4,34 @@ const jwt = require('jsonwebtoken');
 const { JWT_SECRET, authMiddleware } = require('../middleware/auth');
 const { getDoc, setDoc, getCollection } = require('../middleware/db');
 
-// Default Admin credentials (fallback)
-const DEFAULT_ADMIN = {
-  id: 'admin_001',
-  username: 'dn_super_admin',
-  passwordHash: bcrypt.hashSync('DN#Shoppy@2026!ProSecure', 10),
-  name: 'DN Shoppy Super Admin',
-  role: 'super_admin',
+// Optional bootstrap admin ONLY when configured explicitly via environment variables
+const getEnvBootstrapAdmin = () => {
+  const username = (process.env.ADMIN_USERNAME || '').trim();
+  const passwordHash = (process.env.ADMIN_PASSWORD_HASH || '').trim();
+  const plainPassword = (process.env.ADMIN_PASSWORD || '').trim();
+  if (!username || (!passwordHash && !plainPassword)) return null;
+
+  return {
+    id: 'admin_001',
+    username,
+    passwordHash: passwordHash || bcrypt.hashSync(plainPassword, 10),
+    name: 'DN Shoppy Super Admin',
+    role: 'super_admin',
+  };
 };
 
-// Helper to get all admins, ensuring default admin is present
+// Helper to get all admins from DB (and env bootstrap fallback only if provided)
 const getAllAdmins = async () => {
+  const envAdmin = getEnvBootstrapAdmin();
   try {
     const dbAdmins = await getCollection('admins');
-    // Combine dbAdmins with DEFAULT_ADMIN if admin_001 isn't in DB yet
-    const hasDefault = dbAdmins.find(a => a.id === 'admin_001');
-    if (!hasDefault) {
-      dbAdmins.push(DEFAULT_ADMIN);
+    if (envAdmin && !dbAdmins.find(a => a.id === 'admin_001')) {
+      dbAdmins.push(envAdmin);
     }
     return dbAdmins;
   } catch (err) {
     console.error("Error fetching admins from DB:", err);
-    return [DEFAULT_ADMIN];
+    return envAdmin ? [envAdmin] : [];
   }
 };
 
@@ -105,6 +111,9 @@ router.post('/verify', (req, res) => {
 router.post('/change-password', authMiddleware, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body;
+    if (!currentPassword || !newPassword || String(newPassword).length < 8) {
+      return res.status(400).json({ error: 'New password must be at least 8 characters long' });
+    }
     // Allow any admin to change their OWN password
     const adminId = req.user.id;
     const admins = await getAllAdmins();

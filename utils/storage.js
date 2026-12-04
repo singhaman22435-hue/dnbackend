@@ -1,15 +1,57 @@
 const cloudinary = require('cloudinary').v2;
 const { S3Client, DeleteObjectCommand } = require('@aws-sdk/client-s3');
 
-// ─── Configure Cloudinary (Legacy) ───
-if (process.env.CLOUDINARY_URL || (process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET)) {
-  if (!process.env.CLOUDINARY_URL) {
-    cloudinary.config({
-      cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-      api_key: process.env.CLOUDINARY_API_KEY,
-      api_secret: process.env.CLOUDINARY_API_SECRET
-    });
+/**
+ * Resolves Cloudinary credentials from environment variables only (never hardcoded).
+ * Supports CLOUDINARY_CLOUD_NAME/API_KEY/API_SECRET, CLOUDINARY_URL, and optional CLOUDINARY_LEGACY_* env vars.
+ */
+function parseCloudinaryUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'cloudinary:' || !parsed.hostname || !parsed.username || !parsed.password) {
+      return null;
+    }
+    return {
+      cloud_name: parsed.hostname,
+      api_key: decodeURIComponent(parsed.username),
+      api_secret: decodeURIComponent(parsed.password),
+    };
+  } catch {
+    return null;
   }
+}
+
+function getPrimaryCloudinaryCredentials() {
+  const fromUrl = parseCloudinaryUrl(process.env.CLOUDINARY_URL);
+  const cloud_name = (process.env.CLOUDINARY_CLOUD_NAME || fromUrl?.cloud_name || '').trim();
+  const api_key = (process.env.CLOUDINARY_API_KEY || fromUrl?.api_key || '').trim();
+  const api_secret = (process.env.CLOUDINARY_API_SECRET || fromUrl?.api_secret || '').trim();
+  if (!cloud_name || !api_key || !api_secret) return null;
+  return { cloud_name, api_key, api_secret };
+}
+
+function resolveCloudinaryCredentials(preferredCloud = null) {
+  const primary = getPrimaryCloudinaryCredentials();
+  if (!preferredCloud) return primary;
+
+  if (primary && primary.cloud_name === preferredCloud) {
+    return primary;
+  }
+
+  const legacyCloud = (process.env.CLOUDINARY_LEGACY_CLOUD_NAME || '').trim();
+  const legacyKey = (process.env.CLOUDINARY_LEGACY_API_KEY || '').trim();
+  const legacySecret = (process.env.CLOUDINARY_LEGACY_API_SECRET || '').trim();
+  if (legacyCloud && legacyCloud === preferredCloud && legacyKey && legacySecret) {
+    return { cloud_name: legacyCloud, api_key: legacyKey, api_secret: legacySecret };
+  }
+
+  return primary && !preferredCloud ? primary : null;
+}
+
+const primaryCloudinary = getPrimaryCloudinaryCredentials();
+if (primaryCloudinary) {
+  cloudinary.config(primaryCloudinary);
 }
 
 // ─── Configure Cloudflare R2 ───
@@ -64,28 +106,21 @@ const deleteImage = async (imageUrl) => {
       const publicId = extractPublicId(imageUrl);
       if (!publicId) return;
 
-      // Detect account dynamically from URL (defaulting to p0cbzhw6)
-      let targetCloud = process.env.CLOUDINARY_CLOUD_NAME || 'p0cbzhw6';
-      let apiKey = process.env.CLOUDINARY_API_KEY || '454734555652622';
-      let apiSecret = process.env.CLOUDINARY_API_SECRET || '8_L4tq_O8yOwRxiMO8VgQ5TAeMs';
-
-      if (imageUrl.includes('/p0cbzhw6/')) {
-        targetCloud = 'p0cbzhw6';
-        apiKey = '454734555652622';
-        apiSecret = '8_L4tq_O8yOwRxiMO8VgQ5TAeMs';
-      } else if (imageUrl.includes('/uje56pqa/')) {
-        targetCloud = 'uje56pqa';
-        apiKey = '361622763294372';
-        apiSecret = 'j5ODN9YzFj11SAqB8xwYzK0zmtQ';
+      const cloudMatch = imageUrl.match(/res\.cloudinary\.com\/([^/]+)\//);
+      const urlCloud = cloudMatch ? cloudMatch[1] : null;
+      const creds = resolveCloudinaryCredentials(urlCloud);
+      if (!creds) {
+        console.warn(`Cloudinary delete skipped: credentials for cloud '${urlCloud || 'default'}' are not configured in environment variables.`);
+        return;
       }
 
       const res = await cloudinary.uploader.destroy(publicId, {
-        cloud_name: targetCloud,
-        api_key: apiKey,
-        api_secret: apiSecret,
+        cloud_name: creds.cloud_name,
+        api_key: creds.api_key,
+        api_secret: creds.api_secret,
         invalidate: true
       });
-      console.log(`Cloudinary image deleted: ${publicId} from ${targetCloud} ->`, res.result);
+      console.log(`Cloudinary image deleted: ${publicId} from ${creds.cloud_name} ->`, res.result);
       return;
     }
 
@@ -111,4 +146,4 @@ const deleteImage = async (imageUrl) => {
   }
 };
 
-module.exports = { deleteImage, s3Client };
+module.exports = { deleteImage, s3Client, resolveCloudinaryCredentials };

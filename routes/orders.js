@@ -10,15 +10,14 @@ const { deleteCache } = require('../utils/cache');
 // Simple in-memory rate limiter to prevent fake order spam (3 orders per 24hrs per IP)
 const orderRateLimits = new Map();
 
-// Permanent Live Razorpay Credentials
-const PERMANENT_RAZORPAY_KEY_ID = 'rzp_live_ToavHwGofVYh11';
-const PERMANENT_RAZORPAY_KEY_SECRET = 'uJ9S2ETCYApXxET691Cmpixk';
-
-// Helper to get Razorpay configuration
+// Helper to get Razorpay configuration strictly from environment variables
 async function getRazorpayConfig() {
-  const keyId = process.env.RAZORPAY_KEY_ID || PERMANENT_RAZORPAY_KEY_ID;
-  const keySecret = process.env.RAZORPAY_KEY_SECRET || PERMANENT_RAZORPAY_KEY_SECRET;
-  return { keyId: keyId.trim(), keySecret: keySecret.trim() };
+  const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+  const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+  if (!keyId || !keySecret) {
+    throw new Error('Razorpay API credentials are not configured in server environment variables.');
+  }
+  return { keyId, keySecret };
 }
 
 // Automatically decrement stock for an order's items and clear products/inventory cache
@@ -198,28 +197,27 @@ router.get('/my-orders', customerAuthMiddleware, async (req, res) => {
 
 // ─── GET Razorpay public Key ID (public) ─────────────────────
 router.get('/razorpay/key', async (req, res) => {
-  try {
-    const { keyId } = await getRazorpayConfig();
-    res.json({ keyId: keyId || null, isConfigured: Boolean(keyId) });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+  res.json({ keyId: keyId || null, isConfigured: Boolean(keyId && process.env.RAZORPAY_KEY_SECRET) });
 });
 
 // ─── POST Razorpay Webhook ───────────────────────────────────
 router.post('/razorpay/webhook', async (req, res) => {
   try {
     const { keySecret } = await getRazorpayConfig();
-    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || keySecret;
+    const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || keySecret || '').trim();
     const signature = req.headers['x-razorpay-signature'];
 
-    if (webhookSecret && signature) {
-      const shasum = crypto.createHmac('sha256', webhookSecret);
-      shasum.update(JSON.stringify(req.body));
-      const digest = shasum.digest('hex');
-      if (digest !== signature) {
-        return res.status(400).json({ error: 'Invalid webhook signature' });
-      }
+    if (!webhookSecret || !signature) {
+      return res.status(400).json({ error: 'Missing webhook signature or secret configuration' });
+    }
+
+    const rawPayload = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body);
+    const digest = crypto.createHmac('sha256', webhookSecret).update(rawPayload).digest('hex');
+    const digestBuf = Buffer.from(digest, 'utf8');
+    const signatureBuf = Buffer.from(String(signature), 'utf8');
+    if (digestBuf.length !== signatureBuf.length || !crypto.timingSafeEqual(digestBuf, signatureBuf)) {
+      return res.status(400).json({ error: 'Invalid webhook signature' });
     }
 
     const event = req.body.event;
@@ -371,7 +369,20 @@ router.post('/', async (req, res) => {
 
     const verifiedSubtotal = serverCalculatedSubtotal;
     const verifiedDelivery = verifiedSubtotal >= 399 ? 0 : 90;
-    const verifiedDiscount = Math.max(0, Number(discount) || 0);
+
+    // Validate promo code server-side against DB promos collection
+    let verifiedDiscount = 0;
+    const normalizedPromo = promoCode ? String(promoCode).trim().toUpperCase().slice(0, 20) : null;
+    if (normalizedPromo) {
+      const promos = await getCollection('promos');
+      const matchedPromo = promos.find(
+        p => p.code && p.code.toUpperCase() === normalizedPromo && p.status === 'active'
+      );
+      if (matchedPromo && Number(matchedPromo.discountPercent) > 0) {
+        const pct = Math.min(100, Math.max(0, Number(matchedPromo.discountPercent)));
+        verifiedDiscount = Math.round((verifiedSubtotal * pct) / 100);
+      }
+    }
     const verifiedTotal = Math.max(0, verifiedSubtotal + verifiedDelivery - verifiedDiscount);
 
     const sanitizedCustomer = {
@@ -396,10 +407,10 @@ router.post('/', async (req, res) => {
       discount: verifiedDiscount,
       delivery: verifiedDelivery,
       total: verifiedTotal,
-      paymentMethod: paymentMethod || 'Razorpay',
-      paymentStatus: paymentStatus || 'Pending',
+      paymentMethod: paymentMethod === 'COD' ? 'COD' : (paymentMethod === 'UPI' ? 'UPI' : 'Razorpay'),
+      paymentStatus: 'Pending',
       orderStatus: 'Pending',
-      promoCode: promoCode ? String(promoCode).trim().slice(0, 20) : null,
+      promoCode: normalizedPromo,
       notes: '',
     };
 

@@ -137,14 +137,19 @@ router.post('/lookbook', authMiddleware, async (req, res) => {
   }
 });
 
-// GET Razorpay status (admin only - permanently configured)
+// GET Razorpay status (admin only)
 router.get('/razorpay', authMiddleware, async (req, res) => {
+  const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+  const hasSecret = Boolean((process.env.RAZORPAY_KEY_SECRET || '').trim());
+  const maskedKeyId = keyId
+    ? `${keyId.slice(0, 12)}${'•'.repeat(Math.max(4, keyId.length - 16))}${keyId.slice(-4)}`
+    : null;
   res.json({
-    keyId: 'rzp_live_ToavHwGofVYh11',
-    hasSecret: true,
-    mode: 'live',
-    isConfigured: true,
-    isPermanent: true
+    keyId: maskedKeyId,
+    hasSecret,
+    mode: keyId.startsWith('rzp_live_') ? 'live' : (keyId.startsWith('rzp_test_') ? 'test' : 'unconfigured'),
+    isConfigured: Boolean(keyId && hasSecret),
+    isPermanent: false
   });
 });
 
