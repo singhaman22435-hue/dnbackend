@@ -203,6 +203,34 @@ router.put('/:id', authMiddleware, async (req, res) => {
     }
 
     const updated = await setDoc('categories', req.params.id, updateData);
+
+    // Keep matching products attached if a sub-category's slug changed during rename
+    if (oldCategory && Array.isArray(oldCategory.types) && Array.isArray(updateData.types)) {
+      const slugChanges = new Map();
+      for (const oldT of oldCategory.types) {
+        const oldKey = oldT?.id || oldT?.slug;
+        if (!oldKey || !oldT?.slug) continue;
+        const nextT = updateData.types.find(nt => (nt?.id || nt?.slug) === oldKey);
+        if (nextT?.slug && nextT.slug !== oldT.slug) {
+          slugChanges.set(oldT.slug, nextT.slug);
+        }
+      }
+      if (slugChanges.size > 0) {
+        const catSlug = updateData.slug || oldCategory.slug || req.params.id;
+        const products = await getCollection('products');
+        let syncedProducts = false;
+        for (const p of products) {
+          if (p.category === catSlug && p.type && slugChanges.has(p.type)) {
+            const nextType = slugChanges.get(p.type);
+            await setDoc('products', p.id, { type: nextType, updatedAt: new Date().toISOString() });
+            await deleteCache(`product_${p.id}`);
+            syncedProducts = true;
+          }
+        }
+        if (syncedProducts) await deleteCache('products');
+      }
+    }
+
     apicache.clear();
     await deleteCache('categories_all');
     await deleteCache('categories');
