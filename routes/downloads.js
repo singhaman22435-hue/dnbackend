@@ -1,6 +1,15 @@
 const express = require('express');
 const router = express.Router();
+const rateLimit = require('express-rate-limit');
 const db = require('../middleware/db');
+
+const downloadLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  message: { status: 'error', message: 'Too many requests. Please try again later.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
 // GET /api/downloads - Fetch total downloads
 router.get('/', async (req, res) => {
@@ -17,8 +26,8 @@ router.get('/', async (req, res) => {
   }
 });
 
-// POST /api/downloads - Increment download counter
-router.post('/', async (req, res) => {
+// POST /api/downloads - Increment download counter (rate-limited)
+router.post('/', downloadLimiter, async (req, res) => {
   try {
     let stats = await db.getDoc('settings', 'downloads');
     let currentCount = 0;

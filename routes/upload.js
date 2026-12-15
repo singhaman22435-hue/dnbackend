@@ -25,10 +25,10 @@ const storage = multer.diskStorage({
     cb(null, uploadDir);
   },
   filename: function (req, file, cb) {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    const ext = path.extname(file.originalname);
-    const sanitizedName = file.originalname.replace(/[^a-zA-Z0-9]/g, '-').replace(ext, '');
-    cb(null, sanitizedName + '-' + uniqueSuffix + ext);
+    const uniqueSuffix = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const base = path.basename(file.originalname || 'file', ext).replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 40) || 'upload';
+    cb(null, `${base}-${uniqueSuffix}${ext}`);
   }
 });
 
@@ -232,26 +232,36 @@ router.get('/session/:sessionId', authMiddleware, async (req, res) => {
   }
 });
 
+const { isSafeHttpUrl } = require('../utils/validators');
+const isValidUploadedMediaUrl = (url) => Boolean(url && typeof url === 'string' && url.trim()) && isSafeHttpUrl(url, { allowUploadRelative: true, httpsOnly: true });
+
 // Hit by the mobile phone after uploading media
 router.post('/session/:sessionId', uploadAuthMiddleware, express.json(), async (req, res) => {
   const { sessionId } = req.params;
+  if (!/^[a-zA-Z0-9_-]{6,64}$/.test(String(sessionId || ''))) {
+    return res.status(400).json({ error: 'Invalid upload session ID' });
+  }
   if (req.uploadAuth && req.uploadAuth.sessionId !== sessionId) {
     return res.status(403).json({ error: 'Upload token does not match this session' });
   }
   const { urls } = req.body;
   
-  if (!urls || !Array.isArray(urls)) {
-    return res.status(400).json({ error: 'Valid urls array is required' });
+  if (!urls || !Array.isArray(urls) || urls.length === 0 || urls.length > 20) {
+    return res.status(400).json({ error: 'Valid urls array (1-20 items) is required' });
+  }
+  const cleanUrls = urls.map(u => (typeof u === 'string' ? u.trim() : '')).filter(Boolean);
+  if (cleanUrls.length !== urls.length || !cleanUrls.every(isValidUploadedMediaUrl)) {
+    return res.status(400).json({ error: 'All upload URLs must be valid HTTPS or /uploads/ URLs' });
   }
 
   // 1. Store in memory
-  mobileUploadSessions.set(sessionId, { status: 'completed', urls });
+  mobileUploadSessions.set(sessionId, { status: 'completed', urls: cleanUrls });
 
   // 2. Store in Postgres DB
   try {
     await setDoc('upload_sessions', sessionId, {
       status: 'completed',
-      urls,
+      urls: cleanUrls,
       createdAt: new Date().toISOString()
     });
   } catch (err) {

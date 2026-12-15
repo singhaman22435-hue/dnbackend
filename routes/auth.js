@@ -1,7 +1,13 @@
 const router = require('express').Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { JWT_SECRET, authMiddleware } = require('../middleware/auth');
+const {
+  JWT_SECRET,
+  authMiddleware,
+  setBootstrapAdminResolver,
+  resolveActiveAdmin,
+  invalidateAdminCache
+} = require('../middleware/auth');
 const { getDoc, setDoc, getCollection } = require('../middleware/db');
 
 // Optional bootstrap admin ONLY when configured explicitly via environment variables
@@ -17,8 +23,11 @@ const getEnvBootstrapAdmin = () => {
     passwordHash: passwordHash || bcrypt.hashSync(plainPassword, 10),
     name: 'DN Shoppy Super Admin',
     role: 'super_admin',
+    tokenVersion: 0
   };
 };
+
+setBootstrapAdminResolver((id) => (id === 'admin_001' ? getEnvBootstrapAdmin() : null));
 
 // Helper to get all admins from DB (and env bootstrap fallback only if provided)
 const getAllAdmins = async () => {
@@ -52,12 +61,14 @@ router.post('/login', async (req, res) => {
     if (!match)
       return res.status(401).json({ error: 'Invalid credentials' });
 
+    const tokenVersion = Number(adminUser.tokenVersion || 0);
     const token = jwt.sign(
       { 
         id: adminUser.id, 
         username: adminUser.username, 
         role: adminUser.role,
-        permissions: adminUser.permissions || []
+        permissions: adminUser.permissions || [],
+        tokenVersion
       },
       JWT_SECRET,
       { expiresIn: '24h' }
@@ -96,12 +107,33 @@ router.post('/logout', (req, res) => {
 });
 
 // POST /api/auth/verify
-router.post('/verify', (req, res) => {
-  const token = req.cookies?.dn_admin_token || req.headers.authorization?.split(' ')[1];
+router.post('/verify', async (req, res) => {
+  const authHeader = req.headers.authorization;
+  const bearer = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const token = bearer || req.cookies?.dn_admin_token;
   if (!token) return res.status(401).json({ valid: false });
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    res.json({ valid: true, admin: decoded });
+    if (!['super_admin', 'admin', 'staff'].includes(decoded.role)) {
+      return res.status(401).json({ valid: false });
+    }
+    const activeAdmin = await resolveActiveAdmin(decoded.id);
+    if (!activeAdmin || activeAdmin.disabled === true) {
+      return res.status(401).json({ valid: false });
+    }
+    if (Number(activeAdmin.tokenVersion || 0) !== Number(decoded.tokenVersion || 0)) {
+      return res.status(401).json({ valid: false });
+    }
+    res.json({
+      valid: true,
+      admin: {
+        id: activeAdmin.id,
+        username: activeAdmin.username,
+        name: activeAdmin.name,
+        role: activeAdmin.role,
+        permissions: activeAdmin.permissions || []
+      }
+    });
   } catch {
     res.status(401).json({ valid: false });
   }
@@ -111,8 +143,11 @@ router.post('/verify', (req, res) => {
 router.post('/change-password', authMiddleware, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body;
-    if (!currentPassword || !newPassword || String(newPassword).length < 8) {
-      return res.status(400).json({ error: 'New password must be at least 8 characters long' });
+    if (!currentPassword || !newPassword || String(newPassword).length < 8 || String(newPassword).length > 128) {
+      return res.status(400).json({ error: 'New password must be between 8 and 128 characters long' });
+    }
+    if (String(currentPassword) === String(newPassword)) {
+      return res.status(400).json({ error: 'New password must be different from your current password' });
     }
     // Allow any admin to change their OWN password
     const adminId = req.user.id;
@@ -129,12 +164,37 @@ router.post('/change-password', authMiddleware, async (req, res) => {
       return res.status(400).json({ error: 'Current password is incorrect' });
     }
 
+    const nextTokenVersion = Number(adminUser.tokenVersion || 0) + 1;
     const newHash = await bcrypt.hash(newPassword, 10);
-    const updatedAdmin = { ...adminUser, passwordHash: newHash };
+    const updatedAdmin = {
+      ...adminUser,
+      passwordHash: newHash,
+      tokenVersion: nextTokenVersion
+    };
     
     await setDoc('admins', adminUser.id, updatedAdmin);
+    invalidateAdminCache(adminUser.id);
+
+    const refreshedToken = jwt.sign(
+      {
+        id: updatedAdmin.id,
+        username: updatedAdmin.username,
+        role: updatedAdmin.role,
+        permissions: updatedAdmin.permissions || [],
+        tokenVersion: nextTokenVersion
+      },
+      JWT_SECRET,
+      { expiresIn: '24h' }
+    );
+
+    res.cookie('dn_admin_token', refreshedToken, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      maxAge: 24 * 60 * 60 * 1000
+    });
     
-    res.json({ success: true, message: 'Password updated successfully' });
+    res.json({ success: true, message: 'Password updated successfully', token: refreshedToken });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

@@ -180,16 +180,32 @@ router.get('/:id', async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── POST create product ─────────────────────────────────────
+const { isSafeHttpUrl } = require('../utils/validators');
+const isSafeMediaUrl = (val) => isSafeHttpUrl(val, { allowRelative: true });
+
 router.post('/', authMiddleware, async (req, res) => {
   try {
-    const id = req.body.id || `P${String(Date.now()).slice(-5)}`;
+    const body = req.body || {};
+    if (body.price !== undefined && (!Number.isFinite(Number(body.price)) || Number(body.price) < 0)) {
+      return res.status(400).json({ error: 'Product price must be a non-negative number' });
+    }
+    if (body.image && !isSafeMediaUrl(body.image)) {
+      return res.status(400).json({ error: 'Invalid product image URL' });
+    }
+    if (body.video && !isSafeMediaUrl(body.video)) {
+      return res.status(400).json({ error: 'Invalid product video URL' });
+    }
+    if (Array.isArray(body.images) && !body.images.every(isSafeMediaUrl)) {
+      return res.status(400).json({ error: 'Invalid URL in product images list' });
+    }
+
+    const id = body.id || `P${String(Date.now()).slice(-5)}`;
     const newProduct = {
-      ...req.body,
+      ...body,
       createdAt: new Date().toISOString(),
-      rating: req.body.rating || 4.0,
-      reviews: req.body.reviews || 0,
-      status: req.body.status || 'active',
+      rating: body.rating || 4.0,
+      reviews: body.reviews || 0,
+      status: body.status || 'active',
     };
     const saved = await addDoc('products', newProduct, id);
     apicache.clear();
@@ -226,8 +242,22 @@ async function deleteUnusedProductImages(urls, excludeProductId) {
 // ─── PUT update product ──────────────────────────────────────
 router.put('/:id', authMiddleware, async (req, res) => {
   try {
+    const body = req.body || {};
+    if (body.price !== undefined && (!Number.isFinite(Number(body.price)) || Number(body.price) < 0)) {
+      return res.status(400).json({ error: 'Product price must be a non-negative number' });
+    }
+    if (body.image && !isSafeMediaUrl(body.image)) {
+      return res.status(400).json({ error: 'Invalid product image URL' });
+    }
+    if (body.video && !isSafeMediaUrl(body.video)) {
+      return res.status(400).json({ error: 'Invalid product video URL' });
+    }
+    if (Array.isArray(body.images) && !body.images.every(isSafeMediaUrl)) {
+      return res.status(400).json({ error: 'Invalid URL in product images list' });
+    }
+
     const oldProduct = await getDoc('products', req.params.id);
-    const updateData = { ...req.body, updatedAt: new Date().toISOString() };
+    const updateData = { ...body, updatedAt: new Date().toISOString() };
     
     // Only diff & delete images when caller explicitly sends updated images/image fields
     // (Prevents Quick Edit / Status Toggle partial updates from wiping Cloudinary images!)

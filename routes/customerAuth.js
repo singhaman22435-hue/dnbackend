@@ -184,6 +184,10 @@ router.post('/google', async (req, res) => {
       return res.status(401).json({ error: 'Invalid Google authentication token' });
     }
 
+    if (!payload?.email || payload.email_verified === false) {
+      return res.status(401).json({ error: 'Verified Google email address is required' });
+    }
+
     const email = payload.email.toLowerCase();
     const name = payload.name;
 

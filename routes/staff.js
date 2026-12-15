@@ -1,7 +1,23 @@
 const router = require('express').Router();
 const bcrypt = require('bcryptjs');
-const { authMiddleware } = require('../middleware/auth');
+const { authMiddleware, invalidateAdminCache } = require('../middleware/auth');
 const { getDoc, setDoc, deleteDoc, getCollection } = require('../middleware/db');
+
+const ALLOWED_PERMISSIONS = new Set([
+  'orders',
+  'products',
+  'categories',
+  'promotions',
+  'live',
+  'inventory',
+  'users',
+  'settings'
+]);
+
+const sanitizePermissions = (raw) => {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter(p => typeof p === 'string' && ALLOWED_PERMISSIONS.has(p)))];
+};
 
 // Middleware to ensure only super_admin can access
 const superAdminOnly = (req, res, next) => {
@@ -43,9 +59,15 @@ router.post('/', async (req, res) => {
     if (!name || !username || !password) {
       return res.status(400).json({ error: 'Name, username, and password are required' });
     }
+    if (username.length < 3 || username.length > 50 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
+      return res.status(400).json({ error: 'Username must be 3-50 characters (letters, numbers, ., _, -)' });
+    }
+    if (String(password).length < 8 || String(password).length > 128) {
+      return res.status(400).json({ error: 'Password must be between 8 and 128 characters' });
+    }
 
     const admins = await getCollection('admins');
-    if (admins.find(a => a.username === username)) {
+    if (admins.find(a => (a.username || '').trim().toLowerCase() === username.toLowerCase())) {
       return res.status(400).json({ error: 'Username already exists' });
     }
 
@@ -54,11 +76,12 @@ router.post('/', async (req, res) => {
     
     const newStaff = {
       id: newId,
-      name,
+      name: name.slice(0, 80),
       username,
       passwordHash,
       role: 'staff',
-      permissions: permissions || []
+      permissions: sanitizePermissions(permissions),
+      tokenVersion: 0
     };
     
     await setDoc('admins', newId, newStaff);
@@ -86,19 +109,32 @@ router.put('/:id', async (req, res) => {
       return res.status(404).json({ error: 'Staff member not found' });
     }
 
-    // Check username uniqueness if changed
-    if (username !== adminUser.username) {
-      const admins = await getCollection('admins');
-      if (admins.find(a => a.username === username && a.id !== id)) {
-        return res.status(400).json({ error: 'Username already taken' });
+    if (password && (String(password).length < 8 || String(password).length > 128)) {
+      return res.status(400).json({ error: 'Password must be between 8 and 128 characters' });
+    }
+
+    if (username) {
+      if (username.length < 3 || username.length > 50 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
+        return res.status(400).json({ error: 'Username must be 3-50 characters (letters, numbers, ., _, -)' });
+      }
+      if (username.toLowerCase() !== (adminUser.username || '').trim().toLowerCase()) {
+        const admins = await getCollection('admins');
+        if (admins.find(a => (a.username || '').trim().toLowerCase() === username.toLowerCase() && a.id !== id)) {
+          return res.status(400).json({ error: 'Username already taken' });
+        }
       }
     }
 
+    const nextPermissions = permissions !== undefined
+      ? sanitizePermissions(permissions)
+      : (adminUser.permissions || []);
+
     const updateData = {
       ...adminUser,
-      name: name || adminUser.name,
+      name: name ? name.slice(0, 80) : adminUser.name,
       username: username || adminUser.username,
-      permissions: permissions || adminUser.permissions || []
+      permissions: nextPermissions,
+      tokenVersion: Number(adminUser.tokenVersion || 0) + 1
     };
 
     if (password) {
@@ -106,6 +142,7 @@ router.put('/:id', async (req, res) => {
     }
 
     await setDoc('admins', id, updateData);
+    invalidateAdminCache(id);
     res.json({ success: true, message: 'Staff updated successfully' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -122,6 +159,7 @@ router.delete('/:id', async (req, res) => {
     }
 
     await deleteDoc('admins', id);
+    invalidateAdminCache(id);
     res.json({ success: true, message: 'Staff deleted successfully' });
   } catch (err) {
     res.status(500).json({ error: err.message });

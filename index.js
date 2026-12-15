@@ -30,17 +30,41 @@ app.set('trust proxy', 1);
 
 // ─── Middleware ───────────────────────────────────────────────
 const allowedOrigins = process.env.NODE_ENV === 'production' 
-  ? ['https://dnshoppy.onrender.com', 'https://dnshoppyfrontend.pages.dev', 'https://dnshoppy.in', 'https://www.dnshoppy.in']
-  : ['http://localhost:5173', 'http://localhost:3000', 'https://dnshoppy.onrender.com', 'https://dnshoppyfrontend.pages.dev', 'https://dnshoppy.in', 'https://www.dnshoppy.in'];
+  ? [
+      'https://dnshoppy.onrender.com',
+      'https://dnbackend-y3x6.onrender.com',
+      'https://dnshoppyfrontend.pages.dev',
+      'https://dnshoppy.in',
+      'https://www.dnshoppy.in'
+    ]
+  : [
+      'http://localhost:5173',
+      'http://localhost:5174',
+      'http://localhost:3000',
+      'https://dnshoppy.onrender.com',
+      'https://dnbackend-y3x6.onrender.com',
+      'https://dnshoppyfrontend.pages.dev',
+      'https://dnshoppy.in',
+      'https://www.dnshoppy.in'
+    ];
+
+const isAllowedOrigin = (origin, req) => {
+  if (!origin || origin === 'null') return false;
+  if (allowedOrigins.includes(origin)) return true;
+  if (origin === 'https://dnshoppyfrontend.pages.dev' || origin.endsWith('.dnshoppyfrontend.pages.dev')) return true;
+  if (process.env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+    return true;
+  }
+  const host = req?.get?.('host');
+  if (host && (origin === `https://${host}` || origin === `http://${host}`)) {
+    return true;
+  }
+  return false;
+};
 
 app.use(cors({ 
   origin: function(origin, callback) {
-    if (
-      !origin || 
-      allowedOrigins.includes(origin) || 
-      origin === 'https://dnshoppyfrontend.pages.dev' ||
-      origin.endsWith('.dnshoppyfrontend.pages.dev')
-    ) {
+    if (!origin || isAllowedOrigin(origin)) {
       callback(null, true);
     } else {
       callback(new Error('Not allowed by CORS'));
@@ -57,6 +81,67 @@ app.use(express.json({
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(cookieParser());
 
+// Prevent prototype pollution across JSON body, query, and params
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const stripDangerousKeys = (value, depth = 0) => {
+  if (!value || typeof value !== 'object' || depth > 12) return value;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      stripDangerousKeys(value[i], depth + 1);
+    }
+    return value;
+  }
+  for (const key of Object.keys(value)) {
+    if (DANGEROUS_KEYS.has(key)) {
+      delete value[key];
+    } else {
+      stripDangerousKeys(value[key], depth + 1);
+    }
+  }
+  return value;
+};
+app.use((req, res, next) => {
+  stripDangerousKeys(req.body);
+  stripDangerousKeys(req.query);
+  stripDangerousKeys(req.params);
+  next();
+});
+
+// CSRF defense-in-depth for cookie-authenticated mutations & foreign origins
+app.use((req, res, next) => {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next();
+  const pathOnly = (req.originalUrl || '').split('?')[0];
+  if (pathOnly === '/api/orders/razorpay/webhook') return next();
+
+  const originHeader = req.headers.origin;
+  if (originHeader && !isAllowedOrigin(originHeader, req)) {
+    return res.status(403).json({ error: 'Cross-site request blocked.' });
+  }
+
+  const hasAuthCookie = Boolean(req.cookies?.dn_admin_token || req.cookies?.dn_customer_token);
+  const hasExplicitAuthHeader = Boolean(
+    (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) ||
+    req.headers['x-upload-token']
+  );
+
+  if (hasAuthCookie && !hasExplicitAuthHeader) {
+    let requestOrigin = originHeader || '';
+    if (!requestOrigin && req.headers.referer) {
+      try {
+        requestOrigin = new URL(req.headers.referer).origin;
+      } catch {
+        requestOrigin = '';
+      }
+    }
+    if (!isAllowedOrigin(requestOrigin, req)) {
+      return res.status(403).json({ error: 'Cross-site request rejected: invalid origin.' });
+    }
+  }
+
+  next();
+});
+
 // ─── Security Middleware ───────────────────────────────────────
 // Set security HTTP headers (helmet) with CSP configured for images
 app.use(helmet({ 
@@ -67,9 +152,16 @@ app.use(helmet({
       styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
       fontSrc: ["'self'", "https://fonts.gstatic.com"],
       imgSrc: ["'self'", "data:", "https:", "http:"],
-      connectSrc: ["'self'", "https://dnshoppy.onrender.com"]
+      connectSrc: [
+        "'self'",
+        "https://dnshoppy.onrender.com",
+        "https://dnbackend-y3x6.onrender.com",
+        "https://dnshoppy.in",
+        "https://www.dnshoppy.in"
+      ]
     }
   },
+  referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
   crossOriginEmbedderPolicy: false, // disabled to allow external images
   crossOriginResourcePolicy: { policy: "cross-origin" }
 }));
@@ -100,14 +192,25 @@ const authLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
+const authActionLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: { status: 'error', message: 'Too many authentication attempts. Please try again after 15 minutes.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 app.use('/api/auth/login', authLimiter);
 app.use('/api/customerAuth/login', authLimiter);
+app.use('/api/auth/change-password', authActionLimiter);
+app.use('/api/customerAuth/register', authActionLimiter);
+app.use('/api/customerAuth/google', authActionLimiter);
 
 // Serve uploaded files statically
 // Serve uploaded images with strong caching (30 days) to save bandwidth and improve performance
 app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
   maxAge: '30d',
-  immutable: true
+  immutable: true,
+  dotfiles: 'deny'
 }));
 
 // ─── Routes ──────────────────────────────────────────────────
@@ -180,10 +283,12 @@ app.use((err, req, res, next) => {
 });
 
 // ─── Start ───────────────────────────────────────────────────
-const server = app.listen(PORT, () => {
-  console.log(`\n🟢 DN Shoppy API running on http://localhost:${PORT}`);
-  console.log(`🔒 Security Hardened (CSRF / Timing-Safe HMAC / Server-Side Price Verification / Strict RBAC / Rate Limited)\n`);
-});
+const server = process.env.DISABLE_SERVER_LISTEN === '1'
+  ? null
+  : app.listen(PORT, () => {
+      console.log(`\n🟢 DN Shoppy API running on http://localhost:${PORT}`);
+      console.log(`🔒 Security Hardened (CSRF / Timing-Safe HMAC / Server-Side Price Verification / Strict RBAC / Rate Limited)\n`);
+    });
 
 // ─── Anti-Crash & Graceful Shutdown ──────────────────────────
 // Prevent Node from crashing on unhandled promise rejections
@@ -201,6 +306,9 @@ process.on('uncaughtException', (err) => {
 // Graceful shutdown
 const gracefulShutdown = () => {
   console.log('🛑 Received shutdown signal, closing server gracefully...');
+  if (!server) {
+    process.exit(0);
+  }
   server.close(() => {
     console.log('🛑 HTTP server closed.');
     process.exit(0);

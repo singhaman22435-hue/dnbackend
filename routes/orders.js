@@ -3,12 +3,89 @@ const { v4: uuidv4 } = require('uuid');
 const XLSX = require('xlsx');
 const Razorpay = require('razorpay');
 const crypto = require('crypto');
+const rateLimit = require('express-rate-limit');
 const { getCollection, getDoc, addDoc, setDoc, deleteDoc, pgPool } = require('../middleware/db');
-const { authMiddleware, customerAuthMiddleware } = require('../middleware/auth');
+const {
+  authMiddleware,
+  customerAuthMiddleware,
+  tryVerifyAdminRequest,
+  tryVerifyCustomerRequest,
+  getOrderAccessKey,
+  verifyOrderAccessKey
+} = require('../middleware/auth');
 const { deleteCache } = require('../utils/cache');
+const { isSafeHttpUrl: baseSafeHttpUrl } = require('../utils/validators');
 
-// Simple in-memory rate limiter to prevent fake order spam (3 orders per 24hrs per IP)
+// Simple in-memory rate limiter to prevent fake order spam (10 orders per 24hrs per IP)
 const orderRateLimits = new Map();
+
+const trackLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 40,
+  message: { error: 'Too many order lookup attempts. Please wait a few minutes.' },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+const paymentLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  message: { error: 'Too many payment attempts. Please try again shortly.' },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+const isSafeHttpUrl = (val) => baseSafeHttpUrl(val, { allowUploadRelative: true });
+
+const maskName = (name) => {
+  if (!name || typeof name !== 'string') return 'Customer';
+  return name
+    .trim()
+    .split(/\s+/)
+    .slice(0, 3)
+    .map(part => (part.length <= 1 ? '*' : `${part[0]}${'*'.repeat(Math.min(4, part.length - 1))}`))
+    .join(' ');
+};
+
+const maskPhone = (phone) => {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length < 4) return '******';
+  return `${'*'.repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+};
+
+// Strips sensitive customer PII & internal payment tokens for public/unauthenticated lookups
+const sanitizePublicOrder = (order) => {
+  if (!order) return null;
+  return {
+    id: order.id,
+    createdAt: order.createdAt,
+    date: order.date,
+    time: order.time,
+    customer: {
+      name: maskName(order.customer?.name),
+      phone: maskPhone(order.customer?.phone),
+      email: '',
+      address: '',
+      city: order.customer?.city || '',
+      state: order.customer?.state || '',
+      pincode: order.customer?.pincode || ''
+    },
+    items: Array.isArray(order.items) ? order.items : [],
+    subtotal: order.subtotal,
+    discount: order.discount,
+    delivery: order.delivery,
+    total: order.total,
+    paymentMethod: order.paymentMethod,
+    paymentStatus: order.paymentStatus,
+    orderStatus: order.orderStatus,
+    courierName: order.courierName || '',
+    trackingId: order.trackingId || '',
+    trackingUrl: isSafeHttpUrl(order.trackingUrl) ? (order.trackingUrl || '') : '',
+    promoCode: order.promoCode || null,
+    paidAt: order.paidAt || null,
+    accessRestricted: true
+  };
+};
 
 // Helper to get Razorpay configuration strictly from environment variables
 async function getRazorpayConfig() {
@@ -212,7 +289,11 @@ router.post('/razorpay/webhook', async (req, res) => {
       return res.status(400).json({ error: 'Missing webhook signature or secret configuration' });
     }
 
-    const rawPayload = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body);
+    if (!req.rawBody || !Buffer.isBuffer(req.rawBody)) {
+      return res.status(400).json({ error: 'Raw webhook payload is required for signature verification' });
+    }
+
+    const rawPayload = req.rawBody.toString('utf8');
     const digest = crypto.createHmac('sha256', webhookSecret).update(rawPayload).digest('hex');
     const digestBuf = Buffer.from(digest, 'utf8');
     const signatureBuf = Buffer.from(String(signature), 'utf8');
@@ -228,8 +309,9 @@ router.post('/razorpay/webhook', async (req, res) => {
 
       if (receipt) {
         const order = await getDoc('orders', receipt);
-        if (order && order.paymentStatus !== 'Paid') {
-          await setDoc('orders', receipt, {
+        const rzpOrderMatches = !order?.razorpayOrderId || !orderRzpId || order.razorpayOrderId === orderRzpId;
+        if (order && order.paymentStatus !== 'Paid' && rzpOrderMatches) {
+          const updatedOrder = await setDoc('orders', receipt, {
             ...order,
             paymentStatus: 'Paid',
             paymentMethod: 'Razorpay',
@@ -238,6 +320,7 @@ router.post('/razorpay/webhook', async (req, res) => {
             orderStatus: order.orderStatus === 'Pending' ? 'Processing' : order.orderStatus,
             paidAt: new Date().toISOString()
           });
+          await decrementOrderStock(updatedOrder);
         }
       }
     }
@@ -249,48 +332,74 @@ router.post('/razorpay/webhook', async (req, res) => {
   }
 });
 
-// ─── GET track orders by Order ID or Phone number (public) ───
-router.get('/track/lookup', async (req, res) => {
+// ─── GET track orders by Order ID or Phone number (public, PII-redacted) ───
+router.get('/track/lookup', trackLimiter, async (req, res) => {
   try {
     const { query } = req.query;
-    if (!query || !query.trim()) {
+    if (!query || typeof query !== 'string' || !query.trim()) {
       return res.status(400).json({ error: 'Order ID or phone number is required' });
     }
     const rawQ = query.trim();
     const qLower = rawQ.toLowerCase();
     const cleanPhone = rawQ.replace(/\D/g, '');
+    const isOrderIdQuery = qLower.startsWith('ord-') && rawQ.length >= 8;
+    const isFullPhoneQuery = cleanPhone.length === 10 || (cleanPhone.length === 12 && cleanPhone.startsWith('91'));
+
+    if (!isOrderIdQuery && !isFullPhoneQuery) {
+      return res.status(400).json({ error: 'Please enter a valid Order ID (e.g. ORD-...) or 10-digit mobile number' });
+    }
+
+    const isAdmin = Boolean(await tryVerifyAdminRequest(req));
 
     // 1. Check direct match by doc ID
-    const direct = await getDoc('orders', rawQ);
-    if (direct) {
-      return res.json([direct]);
+    if (isOrderIdQuery) {
+      const direct = await getDoc('orders', rawQ);
+      if (direct) {
+        return res.json([isAdmin ? direct : sanitizePublicOrder(direct)]);
+      }
     }
 
     // 2. Search through orders collection
     const orders = await getCollection('orders');
     const matches = orders.filter(o => {
-      const idMatch = o.id && o.id.toLowerCase() === qLower;
+      const idMatch = isOrderIdQuery && o.id && o.id.toLowerCase() === qLower;
       const phoneDigits = o.customer?.phone ? o.customer.phone.toString().replace(/\D/g, '') : '';
-      const phoneMatch = cleanPhone.length >= 10 && phoneDigits.endsWith(cleanPhone.slice(-10));
+      const phoneMatch = isFullPhoneQuery && phoneDigits.length >= 10 && phoneDigits.endsWith(cleanPhone.slice(-10));
       return idMatch || phoneMatch;
     });
 
     matches.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-    res.json(matches);
+    const capped = matches.slice(0, 10);
+    res.json(isAdmin ? capped : capped.map(sanitizePublicOrder));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// ─── GET single order (public - for user invoice after checkout) ──
-router.get('/:id', async (req, res) => {
+// ─── GET single order (authorized admin / order access key gets full; public gets redacted summary) ──
+router.get('/:id', trackLimiter, async (req, res) => {
   try {
-    const order = await getDoc('orders', req.params.id);
+    let order = await getDoc('orders', req.params.id);
     if (!order) return res.status(404).json({ error: 'Order not found' });
     if (order.paymentStatus !== 'Paid' && order.razorpayOrderId) {
       order = await checkAndSyncRazorpayPayment(order);
     }
-    res.json(order);
+
+    const isAdmin = Boolean(await tryVerifyAdminRequest(req));
+    const customerUser = await tryVerifyCustomerRequest(req);
+    const isOrderOwner = Boolean(
+      customerUser && (
+        (customerUser.email && order.customer?.email && String(customerUser.email).toLowerCase() === String(order.customer.email).toLowerCase()) ||
+        (customerUser.phone && order.customer?.phone && String(customerUser.phone).replace(/\D/g, '').slice(-10) === String(order.customer.phone).replace(/\D/g, '').slice(-10))
+      )
+    );
+    const providedKey = req.headers['x-order-key'] || req.query.key;
+    const hasAccessKey = verifyOrderAccessKey(order.id, typeof providedKey === 'string' ? providedKey : '');
+
+    if (isAdmin || isOrderOwner || hasAccessKey) {
+      return res.json(order);
+    }
+    res.json(sanitizePublicOrder(order));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -318,14 +427,15 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ error: 'Please enter a valid 6-digit Pincode.' });
     }
 
-    if (!items || !Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ error: 'Order must contain at least one product.' });
+    if (!items || !Array.isArray(items) || items.length === 0 || items.length > 50) {
+      return res.status(400).json({ error: 'Order must contain between 1 and 50 products.' });
     }
 
     // Basic IP Rate Limiting (Prevent bot spam/fake orders)
-    const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const nowMs = Date.now();
     const limitWindow = 24 * 60 * 60 * 1000; // 24 hours
+    if (orderRateLimits.size > 2000) orderRateLimits.clear();
     
     if (orderRateLimits.has(ip)) {
       const history = orderRateLimits.get(ip).filter(t => nowMs - t < limitWindow);
@@ -343,28 +453,35 @@ router.post('/', async (req, res) => {
     const verifiedItems = [];
 
     for (const item of items) {
-      const pId = item.productId || item.id;
-      if (!pId) continue;
+      const pId = item?.productId || item?.id;
+      if (!pId) {
+        return res.status(400).json({ error: 'Each order item must include a valid product ID.' });
+      }
 
-      const qty = Math.max(1, Math.min(50, parseInt(item.quantity) || 1));
-      const dbProduct = await getDoc('products', pId);
+      const qty = Math.max(1, Math.min(50, parseInt(item.quantity, 10) || 1));
+      const dbProduct = await getDoc('products', String(pId));
 
-      // Enforce true catalog price from DB (prevents tampering)
-      const realPrice = dbProduct && !isNaN(Number(dbProduct.price)) 
-        ? Number(dbProduct.price) 
-        : Math.max(0, Number(item.price) || 0);
+      // Strictly require an active catalog product with a valid DB price (zero client price fallback)
+      if (!dbProduct || dbProduct.status === 'inactive' || isNaN(Number(dbProduct.price)) || Number(dbProduct.price) <= 0) {
+        return res.status(400).json({ error: `Product "${item.productName || pId}" is unavailable or invalid.` });
+      }
 
+      const realPrice = Number(dbProduct.price);
       serverCalculatedSubtotal += realPrice * qty;
 
       verifiedItems.push({
         productId: String(pId),
-        productName: String(dbProduct?.name || item.productName || item.name || 'Product').slice(0, 150),
+        productName: String(dbProduct.name || 'Product').slice(0, 150),
         price: realPrice,
         quantity: qty,
         selectedSize: item.selectedSize ? String(item.selectedSize).slice(0, 20) : null,
         selectedColor: item.selectedColor ? String(item.selectedColor).slice(0, 30) : null,
-        image: dbProduct?.images?.[0] || item.image || null
+        image: dbProduct.images?.[0] || dbProduct.image || null
       });
+    }
+
+    if (verifiedItems.length === 0 || serverCalculatedSubtotal <= 0) {
+      return res.status(400).json({ error: 'Order must contain valid catalog products.' });
     }
 
     const verifiedSubtotal = serverCalculatedSubtotal;
@@ -384,6 +501,9 @@ router.post('/', async (req, res) => {
       }
     }
     const verifiedTotal = Math.max(0, verifiedSubtotal + verifiedDelivery - verifiedDiscount);
+    if (verifiedTotal <= 0) {
+      return res.status(400).json({ error: 'Calculated order total must be greater than zero.' });
+    }
 
     const sanitizedCustomer = {
       name: String(customer.name).trim().slice(0, 100),
@@ -412,44 +532,14 @@ router.post('/', async (req, res) => {
       orderStatus: 'Pending',
       promoCode: normalizedPromo,
       notes: '',
+      stockDecremented: false
     };
 
     const newOrder = await addDoc('orders', orderData, id);
+    const updatedWithStock = await decrementOrderStock(newOrder);
+    const accessKey = getOrderAccessKey(id);
 
-    // Automatically decrement stock for purchased items
-    if (items && Array.isArray(items)) {
-      for (const item of items) {
-        if (item.productId) {
-          try {
-            const product = await getDoc('products', item.productId);
-            if (product) {
-              const updates = {};
-              const qty = item.quantity || 1;
-              
-              // Decrement specific size stock if applicable
-              if (item.selectedSize && product.sizeStock && product.sizeStock[item.selectedSize] !== undefined) {
-                updates.sizeStock = { ...product.sizeStock };
-                updates.sizeStock[item.selectedSize] = Math.max(0, parseInt(updates.sizeStock[item.selectedSize] || 0) - qty);
-              }
-              
-              // Always decrement global stock as fallback/total
-              if (product.stock !== undefined && product.stock !== null && product.stock !== '') {
-                const currentStock = parseInt(product.stock) || 0;
-                updates.stock = Math.max(0, currentStock - qty);
-              }
-              
-              if (Object.keys(updates).length > 0) {
-                await setDoc('products', item.productId, { ...product, ...updates });
-              }
-            }
-          } catch (e) {
-            console.error(`Failed to update stock for ${item.productId}:`, e);
-          }
-        }
-      }
-    }
-
-    res.status(201).json(newOrder);
+    res.status(201).json({ ...updatedWithStock, accessKey });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -484,10 +574,57 @@ router.post('/sync-all-razorpay', authMiddleware, async (req, res) => {
   }
 });
 
-// ─── PUT update order ────────────────────────────────────────
+// ─── PUT update order (Admin, whitelisted fields) ───────────
 router.put('/:id', authMiddleware, async (req, res) => {
   try {
-    const updated = await setDoc('orders', req.params.id, req.body);
+    const existing = await getDoc('orders', req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Order not found' });
+
+    const body = req.body || {};
+    if (body.trackingUrl !== undefined && !isSafeHttpUrl(body.trackingUrl)) {
+      return res.status(400).json({ error: 'Tracking URL must start with https:// or http://' });
+    }
+
+    const allowedUpdates = {};
+    const scalarFields = [
+      'orderStatus',
+      'paymentStatus',
+      'paymentMethod',
+      'courierName',
+      'trackingId',
+      'trackingUrl',
+      'notes',
+      'utrNumber',
+      'promoCode'
+    ];
+    for (const f of scalarFields) {
+      if (body[f] !== undefined) {
+        allowedUpdates[f] = body[f];
+      }
+    }
+    if (body.customer && typeof body.customer === 'object') {
+      allowedUpdates.customer = {
+        ...existing.customer,
+        name: body.customer.name !== undefined ? String(body.customer.name).slice(0, 100) : existing.customer?.name,
+        phone: body.customer.phone !== undefined ? String(body.customer.phone).slice(0, 20) : existing.customer?.phone,
+        email: body.customer.email !== undefined ? String(body.customer.email).slice(0, 100) : existing.customer?.email,
+        address: body.customer.address !== undefined ? String(body.customer.address).slice(0, 300) : existing.customer?.address,
+        city: body.customer.city !== undefined ? String(body.customer.city).slice(0, 100) : existing.customer?.city,
+        state: body.customer.state !== undefined ? String(body.customer.state).slice(0, 100) : existing.customer?.state,
+        pincode: body.customer.pincode !== undefined ? String(body.customer.pincode).slice(0, 12) : existing.customer?.pincode
+      };
+    }
+    for (const numField of ['subtotal', 'discount', 'delivery', 'total']) {
+      if (body[numField] !== undefined && Number.isFinite(Number(body[numField])) && Number(body[numField]) >= 0) {
+        allowedUpdates[numField] = Number(body[numField]);
+      }
+    }
+
+    const updated = await setDoc('orders', req.params.id, {
+      ...existing,
+      ...allowedUpdates,
+      updatedAt: new Date().toISOString()
+    });
     res.json(updated);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -590,9 +727,8 @@ router.get('/export/excel', authMiddleware, async (req, res) => {
   }
 });
 
-// ─── POST submit UTR for UPI payment verification ────────────
-// This is called from the frontend AFTER user has paid & returned
-router.post('/:id/verify-utr', async (req, res) => {
+// ─── POST submit UTR for UPI payment verification (Admin only) ──
+router.post('/:id/verify-utr', authMiddleware, async (req, res) => {
   try {
     const { utrNumber, paymentScreenshot } = req.body;
     
@@ -600,8 +736,8 @@ router.post('/:id/verify-utr', async (req, res) => {
       return res.status(400).json({ error: 'If provided, UTR must be exactly 12 digits' });
     }
     
-    if (!paymentScreenshot) {
-      return res.status(400).json({ error: 'Payment screenshot is required' });
+    if (!paymentScreenshot || !isSafeHttpUrl(paymentScreenshot)) {
+      return res.status(400).json({ error: 'Valid payment screenshot URL is required' });
     }
 
     const order = await getDoc('orders', req.params.id);
@@ -627,7 +763,7 @@ router.post('/:id/verify-utr', async (req, res) => {
 });
 
 // ─── POST create Razorpay order for an existing order ─────────
-router.post('/:id/razorpay-order', async (req, res) => {
+router.post('/:id/razorpay-order', paymentLimiter, async (req, res) => {
   try {
     const order = await getDoc('orders', req.params.id);
     if (!order) return res.status(404).json({ error: 'Order not found' });
@@ -676,7 +812,7 @@ router.post('/:id/razorpay-order', async (req, res) => {
 });
 
 // ─── POST verify Razorpay payment ────────────────────────────
-router.post('/:id/verify-razorpay', async (req, res) => {
+router.post('/:id/verify-razorpay', paymentLimiter, async (req, res) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
 
@@ -687,37 +823,47 @@ router.post('/:id/verify-razorpay', async (req, res) => {
     const order = await getDoc('orders', req.params.id);
     if (!order) return res.status(404).json({ error: 'Order not found' });
 
+    if (order.paymentStatus === 'Paid') {
+      return res.status(400).json({ error: 'Order is already marked as paid' });
+    }
+
+    // Bind verification strictly to the Razorpay order ID created for this specific order
+    if (!order.razorpayOrderId || String(razorpay_order_id).trim() !== String(order.razorpayOrderId).trim()) {
+      return res.status(400).json({ error: 'Payment verification failed: Order ID mismatch' });
+    }
+
     const { keySecret } = await getRazorpayConfig();
     if (!keySecret) {
       return res.status(500).json({ error: 'Razorpay secret is not configured' });
     }
 
     // Verify HMAC-SHA256 signature using timing-safe comparison
-    const body = `${razorpay_order_id}|${razorpay_payment_id}`;
+    const body = `${String(razorpay_order_id).trim()}|${String(razorpay_payment_id).trim()}`;
     const expectedSignature = crypto
       .createHmac('sha256', keySecret)
-      .update(body.toString())
+      .update(body)
       .digest('hex');
 
     const expectedBuf = Buffer.from(expectedSignature, 'utf8');
-    const providedBuf = Buffer.from(String(razorpay_signature), 'utf8');
+    const providedBuf = Buffer.from(String(razorpay_signature).trim(), 'utf8');
 
     if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
       return res.status(400).json({ error: 'Payment verification failed: Invalid signature' });
     }
 
-    // Mark as Paid
+    // Mark as Paid & ensure stock is decremented once
     const updated = await setDoc('orders', req.params.id, {
       ...order,
       paymentMethod: 'Razorpay',
       paymentStatus: 'Paid',
-      razorpayPaymentId: razorpay_payment_id,
-      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: String(razorpay_payment_id).trim(),
+      razorpayOrderId: order.razorpayOrderId,
       orderStatus: order.orderStatus === 'Pending' ? 'Processing' : order.orderStatus,
       paidAt: new Date().toISOString()
     });
+    const finalOrder = await decrementOrderStock(updated);
 
-    res.json({ success: true, order: updated });
+    res.json({ success: true, order: finalOrder, accessKey: getOrderAccessKey(finalOrder.id) });
   } catch (err) {
     console.error('Error verifying Razorpay payment:', err);
     res.status(500).json({ error: err.message || 'Payment verification failed' });

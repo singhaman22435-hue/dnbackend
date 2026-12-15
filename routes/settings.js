@@ -2,7 +2,8 @@ const router = require('express').Router();
 const { getDoc, setDoc, getCollection } = require('../middleware/db');
 const { authMiddleware } = require('../middleware/auth');
 const { getCache, setCache, deleteCache } = require('../utils/cache');
-const jwt = require('jsonwebtoken');
+const { isSafeHttpUrl } = require('../utils/validators');
+const isSafeUrlOrPath = (val) => isSafeHttpUrl(val, { allowRelative: true });
 
 const defaultHeroSlides = [
   {
@@ -80,16 +81,35 @@ router.get('/hero', async (req, res) => {
 // POST update hero settings (admin only)
 router.post('/hero', authMiddleware, async (req, res) => {
   try {
-    if (req.user.role !== 'admin' && req.user.role !== 'super_admin' && req.user.role !== undefined) {
+    if (req.user.role !== 'admin' && req.user.role !== 'super_admin') {
       return res.status(403).json({ error: 'Admin access required' });
     }
     
     const { slides } = req.body;
-    if (!Array.isArray(slides)) {
-      return res.status(400).json({ error: 'Slides must be an array' });
+    if (!Array.isArray(slides) || slides.length === 0 || slides.length > 20) {
+      return res.status(400).json({ error: 'Slides must be a non-empty array (max 20)' });
     }
 
-    await setDoc('settings', 'hero', { slides });
+    const sanitizedSlides = [];
+    for (let i = 0; i < slides.length; i++) {
+      const s = slides[i] || {};
+      if (!isSafeUrlOrPath(s.image) || !isSafeUrlOrPath(s.mobileImage) || !isSafeUrlOrPath(s.link)) {
+        return res.status(400).json({ error: `Invalid URL in hero slide #${i + 1}` });
+      }
+      sanitizedSlides.push({
+        id: s.id ?? i + 1,
+        image: typeof s.image === 'string' ? s.image.trim() : '',
+        mobileImage: typeof s.mobileImage === 'string' ? s.mobileImage.trim() : '',
+        eyebrow: typeof s.eyebrow === 'string' ? s.eyebrow.slice(0, 120) : '',
+        title: typeof s.title === 'string' ? s.title.slice(0, 160) : '',
+        subtitle: typeof s.subtitle === 'string' ? s.subtitle.slice(0, 400) : '',
+        cta: typeof s.cta === 'string' ? s.cta.slice(0, 60) : '',
+        link: typeof s.link === 'string' ? s.link.trim().slice(0, 300) : '/products',
+        align: s.align === 'center' || s.align === 'right' ? s.align : 'left'
+      });
+    }
+
+    await setDoc('settings', 'hero', { slides: sanitizedSlides });
     await deleteCache('settings_hero');
     res.json({ success: true, message: 'Hero settings updated successfully' });
   } catch (err) {
@@ -122,13 +142,20 @@ router.get('/lookbook', async (req, res) => {
 // POST update lookbook settings (admin only)
 router.post('/lookbook', authMiddleware, async (req, res) => {
   try {
-    if (req.user.role !== 'admin' && req.user.role !== 'super_admin' && req.user.role !== undefined) {
+    if (req.user.role !== 'admin' && req.user.role !== 'super_admin') {
       return res.status(403).json({ error: 'Admin access required' });
     }
     
     const { image1, image2, image3 } = req.body;
-    
-    await setDoc('settings', 'lookbook', { image1, image2, image3 });
+    if (!isSafeUrlOrPath(image1) || !isSafeUrlOrPath(image2) || !isSafeUrlOrPath(image3)) {
+      return res.status(400).json({ error: 'Lookbook image URLs must use https://, http://, or a relative path' });
+    }
+
+    await setDoc('settings', 'lookbook', {
+      image1: typeof image1 === 'string' ? image1.trim() : '',
+      image2: typeof image2 === 'string' ? image2.trim() : '',
+      image3: typeof image3 === 'string' ? image3.trim() : ''
+    });
     await deleteCache('settings_lookbook');
     res.json({ success: true, message: 'Lookbook settings updated successfully' });
   } catch (err) {
@@ -166,7 +193,7 @@ router.get('/upi', async (req, res) => {
 // Admin-only batch Cloudinary URL migration / backup restore helper
 router.post('/migrate-p0c', authMiddleware, async (req, res) => {
   try {
-    if (req.user.role !== 'admin' && req.user.role !== 'super_admin' && req.user.role !== undefined) {
+    if (req.user.role !== 'admin' && req.user.role !== 'super_admin') {
       return res.status(403).json({ error: 'Admin access required' });
     }
 

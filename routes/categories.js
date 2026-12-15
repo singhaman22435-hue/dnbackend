@@ -150,10 +150,20 @@ router.get('/', async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+const { isSafeHttpUrl } = require('../utils/validators');
+const isSafeCategoryUrl = (val) => isSafeHttpUrl(val, { allowRelative: true });
+
 router.post('/', authMiddleware, async (req, res) => {
   try {
-    const catData = { ...req.body, createdAt: new Date().toISOString() };
-    const id = req.body.slug || `cat_${Date.now()}`;
+    const body = req.body || {};
+    if (body.image && !isSafeCategoryUrl(body.image)) {
+      return res.status(400).json({ error: 'Invalid category image URL' });
+    }
+    if (Array.isArray(body.types) && !body.types.every(t => isSafeCategoryUrl(t?.image))) {
+      return res.status(400).json({ error: 'Invalid sub-category image URL' });
+    }
+    const catData = { ...body, createdAt: new Date().toISOString() };
+    const id = body.slug || `cat_${Date.now()}`;
     const saved = await addDoc('categories', catData, id);
     apicache.clear();
     await deleteCache('categories_all');
@@ -187,8 +197,15 @@ async function deleteUnusedCategoryImages(urls, excludeCategoryId) {
 
 router.put('/:id', authMiddleware, async (req, res) => {
   try {
+    const body = req.body || {};
+    if (body.image && !isSafeCategoryUrl(body.image)) {
+      return res.status(400).json({ error: 'Invalid category image URL' });
+    }
+    if (Array.isArray(body.types) && !body.types.every(t => isSafeCategoryUrl(t?.image))) {
+      return res.status(400).json({ error: 'Invalid sub-category image URL' });
+    }
     const oldCategory = await getDoc('categories', req.params.id);
-    const updateData = req.body;
+    const updateData = body;
 
     if (oldCategory) {
       const removedImages = [];
