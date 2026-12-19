@@ -59,7 +59,8 @@ async function isCloudinaryFreeQuotaSafe(creds, { forceRefresh = false } = {}) {
 
     const creditsUsage = Number(usage?.credits?.usage ?? 0);
     const creditsLimit = Number(usage?.credits?.limit ?? 25);
-    const creditPct = creditsLimit > 0 ? (creditsUsage / creditsLimit) * 100 : 0;
+    const permanentLimit = creditsLimit > 0 ? Math.min(creditsLimit, 25) : 25;
+    const creditPct = (creditsUsage / permanentLimit) * 100;
     const metricPcts = [
       Number(usage?.credits?.used_percent ?? creditPct),
       Number(usage?.bandwidth?.used_percent ?? 0),
