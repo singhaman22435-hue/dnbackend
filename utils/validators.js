@@ -10,7 +10,7 @@ function isSafeHttpUrl(val, { allowRelative = false, allowUploadRelative = false
   if (allowRelative && trimmed.startsWith('/') && !trimmed.startsWith('//')) {
     return !trimmed.includes('..');
   }
-  if (allowUploadRelative && trimmed.startsWith('/uploads/') && !trimmed.includes('..')) {
+  if (allowUploadRelative && (trimmed.startsWith('/uploads/') || trimmed.startsWith('/api/media/')) && !trimmed.includes('..')) {
     return true;
   }
 

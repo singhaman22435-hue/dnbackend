@@ -11,6 +11,9 @@ const { PutObjectCommand } = require('@aws-sdk/client-s3');
 const { s3Client, resolveCloudinaryCredentials } = require('../utils/storage');
 const { getDoc, setDoc, deleteDoc } = require('../middleware/db');
 const { authMiddleware, uploadAuthMiddleware, JWT_SECRET } = require('../middleware/auth');
+const { saveMediaBuffer } = require('./media');
+
+let cloudinaryCooldownUntil = 0;
 
 // Create uploads directory if it doesn't exist
 const isVercel = process.env.VERCEL === '1';
@@ -92,43 +95,46 @@ router.post('/', uploadAuthMiddleware, upload.single('file'), async (req, res) =
       }
     }
 
-    // 1. Cloudinary Upload (Environment-configured with WebP + Eco downscaling)
+    // 2. Cloudinary Upload (only if configured and not frozen/rate-limited)
     const cloudinaryConfig = resolveCloudinaryCredentials();
-    if (!cloudinaryConfig) {
-      throw new Error('Cloudinary API credentials are not configured in server environment variables.');
-    }
+    if (cloudinaryConfig && Date.now() >= cloudinaryCooldownUntil) {
+      try {
+        const isImageUpload = (req.file.mimetype || '').startsWith('image/') && !req.file.mimetype.includes('gif');
+        const uploadOptions = {
+          folder: 'dnshoppy',
+          resource_type: isImageUpload ? 'image' : 'auto',
+          ...(isImageUpload ? {
+            format: 'webp',
+            transformation: [
+              { width: 900, height: 1200, crop: 'limit' },
+              { quality: 'auto:eco' }
+            ]
+          } : {})
+        };
 
-    try {
-      const isImageUpload = (req.file.mimetype || '').startsWith('image/') && !req.file.mimetype.includes('gif');
-      const uploadOptions = {
-        folder: 'dnshoppy',
-        resource_type: isImageUpload ? 'image' : 'auto',
-        ...(isImageUpload ? {
-          format: 'webp',
-          transformation: [
-            { width: 900, height: 1200, crop: 'limit' },
-            { quality: 'auto:eco' }
-          ]
-        } : {})
-      };
+        const result = await cloudinary.uploader.upload(req.file.path, {
+          ...uploadOptions,
+          ...cloudinaryConfig
+        });
 
-      const result = await cloudinary.uploader.upload(req.file.path, {
-        ...uploadOptions,
-        ...cloudinaryConfig
-      });
-
-      if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
-      return res.json({ url: result.secure_url });
-    } catch (err) {
-      console.warn('Cloudinary upload failed, attempting next fallback:', err.message);
-      if (!fs.existsSync(req.file.path)) {
-        throw new Error('Cloudinary upload failed: ' + (err.message || 'Unknown error'));
+        if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        return res.json({ url: result.secure_url });
+      } catch (err) {
+        const errMsg = err?.error?.message || err?.message || '';
+        const httpCode = err?.error?.http_code || err?.http_code;
+        if (httpCode === 401 || httpCode === 402 || httpCode === 420 || /disabled|limit|quota/i.test(errMsg)) {
+          cloudinaryCooldownUntil = Date.now() + 15 * 60 * 1000;
+        }
+        console.warn('Cloudinary upload failed, falling back to permanent storage:', errMsg || err);
+        if (!fs.existsSync(req.file.path)) {
+          throw new Error('Cloudinary upload failed: ' + (errMsg || 'Unknown error'));
+        }
       }
     }
 
-    // 2. Fallback to ImgBB
+    // 3. Fallback to ImgBB
     const imgbbKey = process.env.IMGBB_API_KEY;
-    if (imgbbKey) {
+    if (imgbbKey && fs.existsSync(req.file.path)) {
       const fileData = fs.readFileSync(req.file.path, { encoding: 'base64' });
       const boundary = '----WebKitFormBoundary' + Math.random().toString(16).substring(2);
       
@@ -150,35 +156,52 @@ router.post('/', uploadAuthMiddleware, upload.single('file'), async (req, res) =
         }
       };
 
-      await new Promise((resolve, reject) => {
-        const request = https.request(options, (response) => {
-          let data = '';
-          response.on('data', chunk => data += chunk);
-          response.on('end', () => {
-            try {
-              const result = JSON.parse(data);
-              if (result.success) {
-                fs.unlinkSync(req.file.path);
-                res.json({ url: result.data.url });
-                resolve();
-              } else {
-                reject(new Error(result.error?.message || 'ImgBB upload failed'));
+      try {
+        await new Promise((resolve, reject) => {
+          const request = https.request(options, (response) => {
+            let data = '';
+            response.on('data', chunk => data += chunk);
+            response.on('end', () => {
+              try {
+                const result = JSON.parse(data);
+                if (result.success) {
+                  if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+                  res.json({ url: result.data.url });
+                  resolve();
+                } else {
+                  reject(new Error(result.error?.message || 'ImgBB upload failed'));
+                }
+              } catch (e) {
+                reject(e);
               }
-            } catch (e) {
-              reject(e);
-            }
+            });
           });
+
+          request.on('error', (e) => reject(e));
+          request.write(postData);
+          request.end();
         });
-
-        request.on('error', (e) => reject(e));
-        request.write(postData);
-        request.end();
-      });
-
-      return;
+        return;
+      } catch (imgbbErr) {
+        console.warn('ImgBB upload failed, falling back to permanent DB storage:', imgbbErr.message);
+      }
     }
 
-    // 3. Fallback: Local upload
+    // 4. Permanent Database Media Fallback for images (persists across Render redeploys + CDN-cached)
+    const isImageFile = (req.file.mimetype || '').startsWith('image/');
+    if (isImageFile && req.file.size <= 5 * 1024 * 1024) {
+      const buf = fs.readFileSync(req.file.path);
+      const mediaId = `med_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
+      const mediaUrl = await saveMediaBuffer({
+        id: mediaId,
+        mime: req.file.mimetype,
+        buffer: buf
+      });
+      if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      return res.json({ url: mediaUrl });
+    }
+
+    // 5. Local fallback (dev only / oversized files)
     const fileUrl = `/uploads/${req.file.filename}`;
     res.json({ url: fileUrl });
     

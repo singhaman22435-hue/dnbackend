@@ -3,13 +3,14 @@ const { getDoc, setDoc, getCollection } = require('../middleware/db');
 const { authMiddleware } = require('../middleware/auth');
 const { getCache, setCache, deleteCache } = require('../utils/cache');
 const { isSafeHttpUrl } = require('../utils/validators');
+const { recoverHeroSlides, recoverLookbook } = require('../utils/mediaRecovery');
 const isSafeUrlOrPath = (val) => isSafeHttpUrl(val, { allowRelative: true });
 
 const defaultHeroSlides = [
   {
     id: 1,
-    image: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/caozyn2vonf5kvp8tjta.webp',
-    mobileImage: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/koj9dhptur0r6vf1dutj.webp',
+    image: 'https://dnshoppy.in/media/m_65741025e9a1.webp',
+    mobileImage: 'https://dnshoppy.in/media/m_b943db1a901f.webp',
     eyebrow: '✨ Royal Kolhapuri Touch',
     title: 'Shine With Elegance',
     subtitle: 'Celebrate special moments in royal Maharashtrian style with our exclusive jewellery and attire.',
@@ -19,8 +20,8 @@ const defaultHeroSlides = [
   },
   {
     id: 2,
-    image: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/gtzfizt9vaxpu1z4vxq1.webp',
-    mobileImage: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/rbncnhu6jdivk2wxxg7q.webp',
+    image: 'https://dnshoppy.in/media/m_2a0c0ef597ec.webp',
+    mobileImage: 'https://dnshoppy.in/media/m_b76469ca861e.webp',
     eyebrow: '💎 Premium Jewellery & Sarees',
     title: 'Timeless Celebrations',
     subtitle: '100% authentic anti-tarnish jewellery, designer nauvari and silk sarees made for you.',
@@ -30,8 +31,8 @@ const defaultHeroSlides = [
   },
   {
     id: 3,
-    image: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/nycopiy6p0zbtoogtqoi.webp',
-    mobileImage: 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1795858894/dnshoppy_hero/pqf3ikw8brhfwxlksaha.webp',
+    image: 'https://dnshoppy.in/media/m_7cdf02263729.webp',
+    mobileImage: 'https://dnshoppy.in/media/m_edf92308fa06.webp',
     eyebrow: '👑 Direct Store Collection 2026',
     title: 'Grace & Heritage',
     subtitle: "Sangrul, Kolhapur's most trusted destination for handcrafted bridal sarees and festive fashion.",
@@ -46,22 +47,23 @@ router.get('/hero', async (req, res) => {
   try {
     res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
     const cached = await getCache('settings_hero');
-    if (cached && Array.isArray(cached) && cached.length > 0) return res.json(cached);
+    if (cached && Array.isArray(cached) && cached.length > 0) return res.json(recoverHeroSlides(cached).slides);
 
     const heroSettings = await getDoc('settings', 'hero');
     let slides = heroSettings && Array.isArray(heroSettings.slides) && heroSettings.slides.length >= 3
-      ? heroSettings.slides
+      ? recoverHeroSlides(heroSettings.slides).slides
       : defaultHeroSlides;
       
     // Guarantee non-empty titles and valid images
     slides = slides.map((s, idx) => {
       const def = defaultHeroSlides[idx % defaultHeroSlides.length];
-      const hasBadImage = !s.image || s.image.includes('qddgcjs6pvajdbvunrqm');
+      const hasBadImage = !s.image || s.image.includes('qddgcjs6pvajdbvunrqm') || s.image.includes('p0cbzhw6');
+      const hasBadMobImage = !s.mobileImage || s.mobileImage.includes('p0cbzhw6');
       return {
         ...def,
         ...s,
         image: hasBadImage ? def.image : s.image,
-        mobileImage: s.mobileImage || def.mobileImage,
+        mobileImage: hasBadMobImage ? def.mobileImage : s.mobileImage,
         title: s.title || def.title,
         eyebrow: s.eyebrow || def.eyebrow,
         subtitle: s.subtitle || def.subtitle,
@@ -123,14 +125,15 @@ router.get('/lookbook', async (req, res) => {
   try {
     res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
     const cached = await getCache('settings_lookbook');
-    if (cached) return res.json(cached);
+    if (cached) return res.json(recoverLookbook(cached).lookbook);
 
     const lookbookSettings = await getDoc('settings', 'lookbook');
-    const data = lookbookSettings || {
-      image1: 'https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?w=800&q=80',
-      image2: 'https://images.unsplash.com/photo-1483985988355-763728e1935b?w=800&q=80',
-      image3: 'https://images.unsplash.com/photo-1529139574466-a303027c1d8b?w=800&q=80'
+    const raw = lookbookSettings || {
+      image1: 'https://dnshoppy.in/media/m_ca0a02dcda4f.webp',
+      image2: 'https://dnshoppy.in/media/m_448dc6abda83.webp',
+      image3: 'https://dnshoppy.in/media/m_469f76c33b51.webp'
     };
+    const data = recoverLookbook(raw).lookbook;
     await setCache('settings_lookbook', data, 300);
     res.json(data);
   } catch (err) {

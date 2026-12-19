@@ -2,6 +2,7 @@ const router = require('express').Router();
 const { getCollection, addDoc, setDoc, deleteDoc, getDoc } = require('../middleware/db');
 const { authMiddleware } = require('../middleware/auth');
 const { deleteImage } = require('../utils/storage');
+const { recoverProductMedia } = require('../utils/mediaRecovery');
 const apicache = require('apicache');
 const cache = apicache.middleware;
 
@@ -82,7 +83,7 @@ router.get('/', async (req, res) => {
       }
     }
 
-    let products = await getCollection('products');
+    let products = (await getCollection('products')).map(recoverProductMedia);
     if (category) products = products.filter(p => p.category === category);
     if (status) products = products.filter(p => p.status === status);
     if (search) {
@@ -170,8 +171,9 @@ router.get('/:id', async (req, res) => {
       if (cached) return res.json(cached);
     }
 
-    const product = await getDoc('products', req.params.id);
-    if (!product) return res.status(404).json({ error: 'Product not found' });
+    const rawProduct = await getDoc('products', req.params.id);
+    if (!rawProduct) return res.status(404).json({ error: 'Product not found' });
+    const product = recoverProductMedia(rawProduct);
 
     if (!isAdmin) {
       await setCache(cacheKey, product, 180);

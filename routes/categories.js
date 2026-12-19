@@ -2,6 +2,7 @@ const router = require('express').Router();
 const { getCollection, addDoc, setDoc, deleteDoc, getDoc } = require('../middleware/db');
 const { authMiddleware } = require('../middleware/auth');
 const { deleteImage } = require('../utils/storage');
+const { recoverCategoryMedia } = require('../utils/mediaRecovery');
 const apicache = require('apicache');
 const cache = apicache.middleware;
 
@@ -142,7 +143,7 @@ router.get('/', async (req, res) => {
       if (cached) return res.json(cached);
     }
 
-    const categories = await getCollection('categories');
+    const categories = (await getCollection('categories')).map(recoverCategoryMedia);
     if (!isAdmin) {
       await setCache('categories_all', categories, 300); // 5 min TTL
     }

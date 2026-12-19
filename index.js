@@ -22,6 +22,10 @@ const liveRouter = require('./routes/live');
 const downloadsRouter = require('./routes/downloads');
 const settingsRouter = require('./routes/settings');
 const staffRouter = require('./routes/staff');
+const { router: mediaRouter } = require('./routes/media');
+const { healFrozenCloudinaryUrls } = require('./utils/mediaRecovery');
+const { getCollection, getDoc, setDoc } = require('./middleware/db');
+const { deleteCache } = require('./utils/cache');
 const app = express();
 const PORT = process.env.PORT || 3001;
 
@@ -177,7 +181,7 @@ const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 mins
   max: 500, // Up from 200 — supports ~10k daily users browsing
   message: { status: 'error', message: 'Too many requests from this IP, please try again after 15 minutes.' },
-  skip: (req) => req.method === 'GET' && req.path.startsWith('/api/products') // Don't rate limit product browsing
+  skip: (req) => req.method === 'GET' && (req.path.startsWith('/products') || req.path.startsWith('/media') || req.originalUrl.startsWith('/api/products') || req.originalUrl.startsWith('/api/media'))
 });
 app.use('/api', limiter);
 
@@ -228,6 +232,7 @@ app.use('/api/live',       liveRouter);
 app.use('/api/downloads',  downloadsRouter);
 app.use('/api/settings',   settingsRouter);
 app.use('/api/staff',      staffRouter);
+app.use('/api/media',      mediaRouter);
 // ─── Simple Subscribe Endpoint with Rate Limiting ───────────────────
 const { addDoc } = require('./middleware/db');
 const subscribeLimiter = rateLimit({
@@ -288,6 +293,9 @@ const server = process.env.DISABLE_SERVER_LISTEN === '1'
   : app.listen(PORT, () => {
       console.log(`\n🟢 DN Shoppy API running on http://localhost:${PORT}`);
       console.log(`🔒 Security Hardened (CSRF / Timing-Safe HMAC / Server-Side Price Verification / Strict RBAC / Rate Limited)\n`);
+      setTimeout(() => {
+        healFrozenCloudinaryUrls({ getCollection, getDoc, setDoc, deleteCache });
+      }, 1500);
     });
 
 // ─── Anti-Crash & Graceful Shutdown ──────────────────────────

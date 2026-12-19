@@ -100,6 +100,18 @@ function extractPublicId(url) {
 const deleteImage = async (imageUrl) => {
   try {
     if (!imageUrl || typeof imageUrl !== 'string') return;
+
+    // 0. Delete from Postgres dn_media store
+    if (imageUrl.includes('/api/media/')) {
+      const { deleteMediaByUrl } = require('../routes/media');
+      await deleteMediaByUrl(imageUrl);
+      return;
+    }
+
+    // Never attempt API cleanup on static recovered files or known dead cloud
+    if (imageUrl.includes('/media/') || imageUrl.includes('res.cloudinary.com/p0cbzhw6/')) {
+      return;
+    }
     
     // 1. Delete from Cloudinary
     if (imageUrl.includes('res.cloudinary.com')) {
