@@ -1,9 +1,16 @@
 const router = require('express').Router();
+const apicache = require('apicache');
 const { getDoc, setDoc, getCollection } = require('../middleware/db');
 const { authMiddleware } = require('../middleware/auth');
 const { getCache, setCache, deleteCache } = require('../utils/cache');
 const { isSafeHttpUrl } = require('../utils/validators');
 const { recoverHeroSlides, recoverLookbook } = require('../utils/mediaRecovery');
+const {
+  resolveCloudinaryCredentials,
+  isCloudinaryFreeQuotaSafe,
+  isCloudinaryCooldownActive,
+  probeP0cAssetDelivery
+} = require('../utils/storage');
 const isSafeUrlOrPath = (val) => isSafeHttpUrl(val, { allowRelative: true });
 
 const defaultHeroSlides = [
@@ -289,13 +296,63 @@ router.post('/migrate-p0c', authMiddleware, async (req, res) => {
     }
 
     await deleteCache('products');
+    await deleteCache('inventory');
     await deleteCache('categories');
-    await deleteCache('settings_');
+    await deleteCache('categories_all');
+    await deleteCache('settings_hero');
+    await deleteCache('settings_lookbook');
+    apicache.clear();
     res.json({ success: true, stats });
   } catch (err) {
     console.error('Migration error:', err);
     res.status(500).json({ error: err.message });
   }
+});
+
+// Public lightweight status so storefront immediately displays p0cbzhw6 assets if unfrozen
+router.get('/media-status', async (req, res) => {
+  try {
+    let sampleP0cUrl = '';
+    try {
+      const products = await getCollection('products');
+      for (const p of products) {
+        const imgs = Array.isArray(p?.images) ? p.images : (p?.image ? [p.image] : []);
+        const found = imgs.find((u) => typeof u === 'string' && u.includes('res.cloudinary.com/p0cbzhw6/'));
+        if (found) {
+          sampleP0cUrl = found;
+          break;
+        }
+      }
+    } catch {}
+
+    const probe = await probeP0cAssetDelivery(sampleP0cUrl);
+    res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=120');
+    res.json({
+      p0cAlive: Boolean(probe.alive),
+      checkedAt: new Date(probe.checkedAt || Date.now()).toISOString(),
+      cloudinaryProtected: true
+    });
+  } catch (err) {
+    res.json({ p0cAlive: false, checkedAt: new Date().toISOString(), cloudinaryProtected: true });
+  }
+});
+
+// Admin-only Cloudinary usage & quota guard telemetry
+router.get('/cloudinary-quota', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin' && req.user.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Admin access required' });
+  }
+  const creds = resolveCloudinaryCredentials();
+  if (!creds) {
+    return res.json({ configured: false, cooldownActive: isCloudinaryCooldownActive() });
+  }
+  const quota = await isCloudinaryFreeQuotaSafe(creds, { forceRefresh: req.query.refresh === '1' });
+  res.json({
+    configured: true,
+    cloudName: creds.cloud_name,
+    cooldownActive: isCloudinaryCooldownActive(),
+    ...quota
+  });
 });
 
 module.exports = router;

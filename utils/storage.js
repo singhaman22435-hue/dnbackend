@@ -1,5 +1,135 @@
 const cloudinary = require('cloudinary').v2;
+const https = require('https');
 const { S3Client, DeleteObjectCommand } = require('@aws-sdk/client-s3');
+
+const CLOUDINARY_SAFE_CREDIT_PCT = 80; // Pause uploads at 80% (20/25 credits) so free tier never locks
+const QUOTA_CACHE_TTL_MS = 15 * 60 * 1000;
+const QUOTA_BLOCK_TTL_MS = 60 * 60 * 1000;
+const PROBE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+let cloudinaryCooldownUntil = 0;
+let cloudinaryQuotaCache = {
+  checkedAt: 0,
+  cloudName: '',
+  safe: true,
+  usedPct: 0,
+  creditsUsage: 0,
+  creditsLimit: 25,
+  reason: 'unchecked'
+};
+let p0cProbeCache = { checkedAt: 0, alive: false, statusCode: 0 };
+
+function markCloudinaryBlocked(cloudName = '', reason = 'limit') {
+  cloudinaryCooldownUntil = Date.now() + QUOTA_BLOCK_TTL_MS;
+  cloudinaryQuotaCache = {
+    checkedAt: Date.now(),
+    cloudName: cloudName || cloudinaryQuotaCache.cloudName,
+    safe: false,
+    usedPct: Math.max(cloudinaryQuotaCache.usedPct || 0, 100),
+    creditsUsage: cloudinaryQuotaCache.creditsUsage || 0,
+    creditsLimit: cloudinaryQuotaCache.creditsLimit || 25,
+    reason
+  };
+}
+
+function isCloudinaryCooldownActive() {
+  return Date.now() < cloudinaryCooldownUntil;
+}
+
+async function isCloudinaryFreeQuotaSafe(creds, { forceRefresh = false } = {}) {
+  if (!creds) return { safe: false, usedPct: 0, creditsUsage: 0, creditsLimit: 25, reason: 'missing_creds' };
+  if (!forceRefresh && isCloudinaryCooldownActive()) {
+    return { ...cloudinaryQuotaCache, safe: false };
+  }
+  if (
+    !forceRefresh &&
+    cloudinaryQuotaCache.cloudName === creds.cloud_name &&
+    Date.now() - cloudinaryQuotaCache.checkedAt < QUOTA_CACHE_TTL_MS
+  ) {
+    return { ...cloudinaryQuotaCache };
+  }
+
+  try {
+    const usage = await cloudinary.api.usage({
+      cloud_name: creds.cloud_name,
+      api_key: creds.api_key,
+      api_secret: creds.api_secret,
+      timeout: 4000
+    });
+
+    const creditsUsage = Number(usage?.credits?.usage ?? 0);
+    const creditsLimit = Number(usage?.credits?.limit ?? 25);
+    const creditPct = creditsLimit > 0 ? (creditsUsage / creditsLimit) * 100 : 0;
+    const metricPcts = [
+      Number(usage?.credits?.used_percent ?? creditPct),
+      Number(usage?.bandwidth?.used_percent ?? 0),
+      Number(usage?.transformations?.used_percent ?? 0),
+      Number(usage?.storage?.used_percent ?? 0),
+      creditPct
+    ].filter(Number.isFinite);
+    const maxPct = metricPcts.length ? Math.max(...metricPcts) : 0;
+
+    const safe = maxPct < CLOUDINARY_SAFE_CREDIT_PCT;
+    if (!safe) {
+      cloudinaryCooldownUntil = Date.now() + QUOTA_BLOCK_TTL_MS;
+      console.warn(`[Cloudinary] Safety cap triggered for ${creds.cloud_name} (${maxPct.toFixed(1)}% >= ${CLOUDINARY_SAFE_CREDIT_PCT}%). Switching uploads to permanent fallback.`);
+    } else {
+      cloudinaryCooldownUntil = 0;
+    }
+
+    cloudinaryQuotaCache = {
+      checkedAt: Date.now(),
+      cloudName: creds.cloud_name,
+      safe,
+      usedPct: Number(maxPct.toFixed(2)),
+      creditsUsage: Number(creditsUsage.toFixed(2)),
+      creditsLimit,
+      reason: safe ? 'ok' : 'safety_cap_reached'
+    };
+    return { ...cloudinaryQuotaCache };
+  } catch (err) {
+    const errMsg = err?.error?.message || err?.message || 'usage_check_failed';
+    const httpCode = err?.error?.http_code || err?.http_code || 0;
+    if (httpCode === 401 || httpCode === 402 || httpCode === 420 || /disabled|limit|quota/i.test(errMsg)) {
+      markCloudinaryBlocked(creds.cloud_name, errMsg);
+      return { ...cloudinaryQuotaCache, safe: false, reason: errMsg };
+    }
+    return { ...cloudinaryQuotaCache, safe: !isCloudinaryCooldownActive(), reason: errMsg };
+  }
+}
+
+function headUrl(targetUrl, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    try {
+      const req = https.request(targetUrl, { method: 'HEAD', timeout: timeoutMs }, (res) => {
+        res.resume();
+        resolve(res.statusCode || 0);
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(0);
+      });
+      req.on('error', () => resolve(0));
+      req.end();
+    } catch {
+      resolve(0);
+    }
+  });
+}
+
+async function probeP0cAssetDelivery(sampleUrl, { forceRefresh = false } = {}) {
+  if (!forceRefresh && Date.now() - p0cProbeCache.checkedAt < PROBE_CACHE_TTL_MS) {
+    return { ...p0cProbeCache };
+  }
+  const target = (typeof sampleUrl === 'string' && sampleUrl.includes('res.cloudinary.com/p0cbzhw6/'))
+    ? sampleUrl
+    : 'https://res.cloudinary.com/p0cbzhw6/image/upload/v1796369819/dnshoppy/cpvm4kdvt5azzaadqzvw.webp';
+
+  const statusCode = await headUrl(target, 4000);
+  const alive = statusCode >= 200 && statusCode < 300;
+  p0cProbeCache = { checkedAt: Date.now(), alive, statusCode };
+  return { ...p0cProbeCache };
+}
 
 /**
  * Resolves Cloudinary credentials from environment variables only (never hardcoded).
@@ -158,4 +288,13 @@ const deleteImage = async (imageUrl) => {
   }
 };
 
-module.exports = { deleteImage, s3Client, resolveCloudinaryCredentials };
+module.exports = {
+  deleteImage,
+  s3Client,
+  resolveCloudinaryCredentials,
+  getPrimaryCloudinaryCredentials,
+  isCloudinaryFreeQuotaSafe,
+  markCloudinaryBlocked,
+  isCloudinaryCooldownActive,
+  probeP0cAssetDelivery
+};

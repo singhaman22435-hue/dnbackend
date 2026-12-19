@@ -8,12 +8,16 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const cloudinary = require('cloudinary').v2;
 const { PutObjectCommand } = require('@aws-sdk/client-s3');
-const { s3Client, resolveCloudinaryCredentials } = require('../utils/storage');
+const {
+  s3Client,
+  resolveCloudinaryCredentials,
+  isCloudinaryFreeQuotaSafe,
+  markCloudinaryBlocked,
+  isCloudinaryCooldownActive
+} = require('../utils/storage');
 const { getDoc, setDoc, deleteDoc } = require('../middleware/db');
 const { authMiddleware, uploadAuthMiddleware, JWT_SECRET } = require('../middleware/auth');
 const { saveMediaBuffer } = require('./media');
-
-let cloudinaryCooldownUntil = 0;
 
 // Create uploads directory if it doesn't exist
 const isVercel = process.env.VERCEL === '1';
@@ -95,35 +99,40 @@ router.post('/', uploadAuthMiddleware, upload.single('file'), async (req, res) =
       }
     }
 
-    // 2. Cloudinary Upload (only if configured and not frozen/rate-limited)
+    // 2. Cloudinary Upload (only if configured, under 80% free credit cap, and not on cooldown)
     const cloudinaryConfig = resolveCloudinaryCredentials();
-    if (cloudinaryConfig && Date.now() >= cloudinaryCooldownUntil) {
+    if (cloudinaryConfig && !isCloudinaryCooldownActive()) {
       try {
-        const isImageUpload = (req.file.mimetype || '').startsWith('image/') && !req.file.mimetype.includes('gif');
-        const uploadOptions = {
-          folder: 'dnshoppy',
-          resource_type: isImageUpload ? 'image' : 'auto',
-          ...(isImageUpload ? {
-            format: 'webp',
-            transformation: [
-              { width: 900, height: 1200, crop: 'limit' },
-              { quality: 'auto:eco' }
-            ]
-          } : {})
-        };
+        const quota = await isCloudinaryFreeQuotaSafe(cloudinaryConfig);
+        if (quota.safe) {
+          const mime = (req.file.mimetype || '').toLowerCase();
+          const isImageUpload = mime.startsWith('image/') && !mime.includes('gif');
+          const isAlreadyCompressedWebp = mime === 'image/webp' && req.file.size <= 600 * 1024;
+          const uploadOptions = {
+            folder: 'dnshoppy',
+            resource_type: isImageUpload ? 'image' : 'auto',
+            ...(isImageUpload && !isAlreadyCompressedWebp ? {
+              format: 'webp',
+              transformation: [
+                { width: 900, height: 1200, crop: 'limit' },
+                { quality: 'auto:eco' }
+              ]
+            } : {})
+          };
 
-        const result = await cloudinary.uploader.upload(req.file.path, {
-          ...uploadOptions,
-          ...cloudinaryConfig
-        });
+          const result = await cloudinary.uploader.upload(req.file.path, {
+            ...uploadOptions,
+            ...cloudinaryConfig
+          });
 
-        if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
-        return res.json({ url: result.secure_url });
+          if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+          return res.json({ url: result.secure_url });
+        }
       } catch (err) {
         const errMsg = err?.error?.message || err?.message || '';
         const httpCode = err?.error?.http_code || err?.http_code;
         if (httpCode === 401 || httpCode === 402 || httpCode === 420 || /disabled|limit|quota/i.test(errMsg)) {
-          cloudinaryCooldownUntil = Date.now() + 15 * 60 * 1000;
+          markCloudinaryBlocked(cloudinaryConfig.cloud_name, errMsg);
         }
         console.warn('Cloudinary upload failed, falling back to permanent storage:', errMsg || err);
         if (!fs.existsSync(req.file.path)) {
